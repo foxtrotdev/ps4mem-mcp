@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.3.0 — 2026-12-30
+
+- **Jeden trwały klient ps4debug** dla narzędzi głównych (`_session`, blokada + reconnect);
+  narzędzia główne nie otwierają już nowego połączenia na każde wywołanie MCP (ogranicza
+  to liczbę połączeń; nie przesądza, że flood był jedyną przyczyną wcześniejszych awarii).
+- **Circuit breaker**: po 3 błędach połączenia/zamkniętych gniazdach narzędzia przez 60 s
+  nie próbują łączyć się z portem 744; komunikat mówi o restarcie PS4 i ponownym wczytaniu
+  NG (`test_circuit_breaker_opens_after_three_failures`).
+- **Bezpiecznik zapisu**: opcjonalny `expected_before` w `write_memory` i `freeze_start`
+  (zapis tylko gdy obecna wartość się zgadza) + weryfikacja, że adres leży w mapie
+  `writable` (`test_write_memory_float_and_hex_verified`).
+- Test stabilności połączenia: `test_main_tools_reuse_one_connection` (status/processes/
+  read_memory = 1 połączenie). Razem 34 testy.
+
 ## 0.2.0 — 2026-12-30
 
 - Dodano zapis pamięci: `write_memory` (`CMD_PROC_WRITE`), odczyt `before`/`after` i `verified`.

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import math
 import os
@@ -102,6 +103,10 @@ TOOLS = [
                 "address": _TOKEN_OR_STRING,
                 "type": {"type": "string", "enum": ["hex", *VALUE_TYPES.keys()]},
                 "value": _NUMBER_OR_STRING,
+                "expected_before": {
+                    **_NUMBER_OR_STRING,
+                    "description": "Bezpiecznik: zapis tylko jeśli obecna wartość (w tym samym formacie co value) się zgadza",
+                },
             },
             "required": ["address", "type", "value"],
             "additionalProperties": False,
@@ -109,7 +114,7 @@ TOOLS = [
     },
     {
         "name": "freeze_start",
-        "description": "Rozpoczyna zamrożenie wartości: najpierw weryfikuje zapis, potem wątek w tle nadpisuje adres co interval_ms (50..5000, domyślnie 200). Działa tylko w procesie MCP; zwraca freeze_id do freeze_stop.",
+        "description": "Rozpoczyna zamrożenie wartości: najpierw weryfikuje zapis, potem wątek w tle nadpisuje adres co interval_ms (50..5000, domyślnie 200). Działa tylko w procesie MCP; zwraca freeze_id do freeze_stop. Opcjonalny expected_before działa jak bezpiecznik.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -117,6 +122,10 @@ TOOLS = [
                 "address": _TOKEN_OR_STRING,
                 "type": {"type": "string", "enum": ["hex", *VALUE_TYPES.keys()]},
                 "value": _NUMBER_OR_STRING,
+                "expected_before": {
+                    **_NUMBER_OR_STRING,
+                    "description": "Bezpiecznik: freeze tylko jeśli obecna wartość (w tym samym formacie co value) się zgadza",
+                },
                 "interval_ms": {"type": "integer", "minimum": 50, "maximum": 5000, "default": 200},
             },
             "required": ["address", "type", "value"],
@@ -210,6 +219,15 @@ _SCAN_STATE: ScanState | None = None
 _FREEZE_LOCK = threading.Lock()
 _FREEZES: dict[str, "_FreezeState"] = {}
 
+_MAIN_LOCK = threading.Lock()
+_MAIN_CLIENT: Ps4DebugClient | None = None
+_MAIN_CLIENT_CONFIG: tuple[str, int] | None = None
+_BREAKER_LOCK = threading.Lock()
+_BREAKER_FAILURES = 0
+_BREAKER_OPEN_UNTIL = 0.0
+_BREAKER_THRESHOLD = 3
+_BREAKER_COOLDOWN_S = 60.0
+
 
 class _FreezeState:
     def __init__(
@@ -289,6 +307,91 @@ def forced_title_id() -> str | None:
 
 def _client() -> Ps4DebugClient:
     return Ps4DebugClient(default_host(), default_port(), timeout=default_timeout())
+
+
+def _breaker_error() -> str | None:
+    now = time.time()
+    with _BREAKER_LOCK:
+        if _BREAKER_OPEN_UNTIL > now:
+            remaining = max(1, int(math.ceil(_BREAKER_OPEN_UNTIL - now)))
+            return (
+                f"circuit breaker otwarty po {_BREAKER_THRESHOLD} błędach połączenia z ps4debug; "
+                f"zrestartuj PS4 i wczytaj payload NG (ponowna próba za ~{remaining} s)"
+            )
+    return None
+
+
+def _record_breaker_failure() -> None:
+    global _BREAKER_FAILURES, _BREAKER_OPEN_UNTIL
+    with _BREAKER_LOCK:
+        _BREAKER_FAILURES += 1
+        if _BREAKER_FAILURES >= _BREAKER_THRESHOLD:
+            _BREAKER_OPEN_UNTIL = time.time() + _BREAKER_COOLDOWN_S
+
+
+def _reset_breaker() -> None:
+    global _BREAKER_FAILURES, _BREAKER_OPEN_UNTIL
+    with _BREAKER_LOCK:
+        _BREAKER_FAILURES = 0
+        _BREAKER_OPEN_UNTIL = 0.0
+
+
+@contextlib.contextmanager
+def _session():
+    """One persistent main ps4debug connection shared by normal MCP tools.
+
+    Opening a fresh connection per tool call flooded ps4debug-NG (8 slots,
+    250 ms accept loop) when an agent looped over hundreds of candidates.
+    Freeze workers keep their own dedicated persistent connections.
+    """
+    global _MAIN_CLIENT, _MAIN_CLIENT_CONFIG
+    _MAIN_LOCK.acquire()
+    try:
+        blocked = _breaker_error()
+        if blocked:
+            raise Ps4DebugUnavailable(blocked)
+        config = (default_host(), default_port())
+        if _MAIN_CLIENT is not None and _MAIN_CLIENT_CONFIG != config:
+            try:
+                _MAIN_CLIENT.close()
+            except Exception:
+                pass
+            _MAIN_CLIENT = None
+            _MAIN_CLIENT_CONFIG = None
+        if _MAIN_CLIENT is None:
+            client = _client()
+            try:
+                client.connect()
+            except Ps4DebugUnavailable:
+                _record_breaker_failure()
+                raise
+            _MAIN_CLIENT = client
+            _MAIN_CLIENT_CONFIG = config
+        client = _MAIN_CLIENT
+        try:
+            yield client
+        except Ps4DebugUnavailable:
+            try:
+                client.close()
+            except Exception:
+                pass
+            _MAIN_CLIENT = None
+            _MAIN_CLIENT_CONFIG = None
+            _record_breaker_failure()
+            raise
+        else:
+            _reset_breaker()
+    finally:
+        _MAIN_LOCK.release()
+
+
+def _ensure_writable(client: Ps4DebugClient, pid: int, address: int, length: int) -> None:
+    for entry in client.maps(pid):
+        if entry.writable and entry.start <= address and address + length <= entry.end:
+            return
+    raise ToolInputError(
+        f"adres {address:#x}..{address + length:#x} nie leży w mapie writable procesu {pid}"
+    )
 
 
 def _require_args(args: dict[str, Any], *, optional: set[str] = frozenset(), required: set[str] = frozenset()) -> None:
@@ -472,7 +575,7 @@ def _tool_status(args: dict[str, Any]) -> dict[str, Any]:
     _require_args(args)
     host, port = default_host(), default_port()
     try:
-        with _client() as client:
+        with _session() as client:
             version = client.version()
             procs = client.processes()
             active = None
@@ -502,7 +605,7 @@ def _tool_status(args: dict[str, Any]) -> dict[str, Any]:
 def _tool_processes(args: dict[str, Any]) -> dict[str, Any]:
     _require_args(args, optional={"filter"})
     needle = _string(args, "filter", optional=True)
-    with _client() as client:
+    with _session() as client:
         procs = client.processes()
         infos = _all_infos(client, procs)
     items = []
@@ -522,7 +625,7 @@ def _tool_maps(args: dict[str, Any]) -> dict[str, Any]:
     scope = _enum(args, "scope", SCOPES, default="writable")
     module = _string(args, "module", optional=True)
     limit = _integer(args, "limit", 100, minimum=1, maximum=500)
-    with _client() as client:
+    with _session() as client:
         info = _resolve_process(client, process)
         selected = resolve_maps(client.maps(info.pid), scope=scope, module=module)
     return {
@@ -541,7 +644,7 @@ def _tool_read_memory(args: dict[str, Any]) -> dict[str, Any]:
     size = 1 if type_name == "hex" else VALUE_TYPES[type_name][1]
     if length < size:
         raise ToolInputError(f"length musi być >= {size} dla typu {type_name}")
-    with _client() as client:
+    with _session() as client:
         info = _resolve_process(client, process)
         data = client.read(info.pid, address, length)
     result: dict[str, Any] = {
@@ -598,13 +701,17 @@ def _decode_bytes(type_name: str, raw: bytes | None) -> Any:
 
 
 def _tool_write_memory(args: dict[str, Any]) -> dict[str, Any]:
-    _require_args(args, optional={"process"}, required={"address", "type", "value"})
+    _require_args(args, optional={"process", "expected_before"}, required={"address", "type", "value"})
     process = _process_arg(args)
     address = _address_arg(args, "address")
     type_name = _enum(args, "type", ["hex", *VALUE_TYPES.keys()])
     payload = _parse_write_payload(type_name, args["value"])
-    with _client() as client:
+    expected = None
+    if "expected_before" in args:
+        expected = _parse_write_payload(type_name, args["expected_before"])
+    with _session() as client:
         info = _resolve_process(client, process)
+        _ensure_writable(client, info.pid, address, len(payload))
         before_bytes = None
         try:
             before_bytes = client.read(info.pid, address, len(payload))
@@ -612,6 +719,10 @@ def _tool_write_memory(args: dict[str, Any]) -> dict[str, Any]:
             raise
         except Ps4DebugError:
             before_bytes = None
+        if expected is not None and before_bytes != expected:
+            raise ToolInputError(
+                f"expected_before nie zgadza się: obecna wartość to {_decode_bytes(type_name, before_bytes)}"
+            )
         client.write(info.pid, address, payload)
         after_bytes = None
         try:
@@ -691,11 +802,18 @@ def _freeze_worker(state: _FreezeState) -> None:
 
 
 def _tool_freeze_start(args: dict[str, Any]) -> dict[str, Any]:
-    _require_args(args, optional={"process", "interval_ms"}, required={"address", "type", "value"})
+    _require_args(
+        args,
+        optional={"process", "expected_before", "interval_ms"},
+        required={"address", "type", "value"},
+    )
     process = _process_arg(args)
     address = _address_arg(args, "address")
     type_name = _enum(args, "type", ["hex", *VALUE_TYPES.keys()])
     payload = _parse_write_payload(type_name, args["value"])
+    expected = None
+    if "expected_before" in args:
+        expected = _parse_write_payload(type_name, args["expected_before"])
     interval_ms = _integer(args, "interval_ms", 200, minimum=50, maximum=5000)
     with _FREEZE_LOCK:
         active = sum(
@@ -706,8 +824,9 @@ def _tool_freeze_start(args: dict[str, Any]) -> dict[str, Any]:
             raise ToolInputError(
                 "limit aktywnych freeze to 4 (każdy trzyma połączenie ps4debug); zatrzymaj któryś przez freeze_stop"
             )
-    with _client() as client:
+    with _session() as client:
         info = _resolve_process(client, process)
+        _ensure_writable(client, info.pid, address, len(payload))
         before_bytes = None
         try:
             before_bytes = client.read(info.pid, address, len(payload))
@@ -715,6 +834,10 @@ def _tool_freeze_start(args: dict[str, Any]) -> dict[str, Any]:
             raise
         except Ps4DebugError:
             before_bytes = None
+        if expected is not None and before_bytes != expected:
+            raise ToolInputError(
+                f"expected_before nie zgadza się: obecna wartość to {_decode_bytes(type_name, before_bytes)}"
+            )
         client.write(info.pid, address, payload)
         after_bytes = None
         try:
@@ -835,7 +958,7 @@ def _tool_scan_start(args: dict[str, Any]) -> dict[str, Any]:
     range_start = _address_arg(args, "range_start", optional=True)
     range_end = _address_arg(args, "range_end", optional=True)
     aligned = _boolean(args, "aligned", True)
-    with _client() as client:
+    with _session() as client:
         info = _resolve_process(client, process)
         selected = resolve_maps(
             client.maps(info.pid), scope=scope, module=module,
@@ -881,7 +1004,7 @@ def _tool_scan_filter(args: dict[str, Any]) -> dict[str, Any]:
         raise ToolInputError("brak wymaganego pola: value")
     if compare == "between" and extra is None:
         raise ToolInputError("between wymaga pola extra")
-    with _client() as client:
+    with _session() as client:
         try:
             outcome = scan_filter(client, state, compare, value, extra)
         except ProcessChangedError:

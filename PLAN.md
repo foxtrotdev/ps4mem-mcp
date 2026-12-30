@@ -77,34 +77,45 @@ Plan: `docs/superpowers/plans/2026-12-29-ps4mem-mcp.md`
   Naprawa w `ps4mem_mcp/protocol.py` (`close()` → `cmd=0`), test
   `test_close_sends_invalid_command_to_release_server_slot`.
 
-## Wnioski końcowe (sesja 30.12.2026)
+## 1. Fakty zaobserwowane (sesja 30.12.2026)
 
-- **Flood połączeń zapchał ps4debug-NG dwukrotnie.** Pierwszy raz freeze otwierał nowe
-  połączenie co tick (naprawione: jedno trwałe połączenie + test limitu połączeń). Drugi
-  raz pętla diagnostyczna 572 × `read_memory` (każde wywołanie MCP = nowe połączenie)
-  zapchała accept-loop NG (8 slotów, 250 ms); port 744 zwraca EOF. Wniosek: nigdy nie
-  wywoływać narzędzi MCP w pętli po setkach adresów; do masowych odczytów używać jednego
-  połączenia/skanu. Objaw = restart PS4 i ponowne wczytanie NG.
-- **Bloki statystyk są ulotne.** Gra alokuje nowe obiekty/przenosi blok przy zmianach
-  (level-up, itemy). Stare adresy stają się śmieciami; zapisy/freeze w nie powodują
-  glitche („biali” wrogowie) i crashe. Zasada: walidować przed zapisem wartości z panelu,
-  przy śmieciach przerywać, nie freeze'ować statystyk.
-- **Błędne mapowanie pól.** Offset `+288` itd. zależał od kopii obiektu; „Moc” okazała się
-  polem złożonym (osobne pole surowe i wyliczone `10.57`); zapisy w złe pola dały
-  `Prędkość ruchu +900%` i `Odnawianie -130%`. Nie zgadywać — potwierdzać panel em.
-- **HP = 0 nie zabija** (`hp <= 0` jest pomijane w obrażeniach); Unholy Vespers ma stały
-  pierścień z knockbackiem, który odcina wrogów nawet przy Mocy 0.01 i Obszarze 0.01.
-- **Payload/środowisko:** `ps4debug-NG v1.3.5` + Apple `/usr/bin/python3`; `uv`/Homebrew
-  Python timeoutuje na 744; BinLoader 9090 tylko do wczytania payloadu.
-- **Stan po sesji:** NG zablokowane po 572 połączeniach — wymagany restart PS4 i ponowne
-  wczytanie NG. Nowy run (Max Health 200) nie dostał jeszcze 5M HP — przerwane. Brak
-  aktywnych freeze (ostatni znany stan). Nierozwiązane: Magnes 200→47, Revivals, poziomy
-  itemów, rozdzielenie Greed/Curse, glitch białych wrogów w starym runie.
+- Port 744 `ps4debug-NG` odpowiadał do serii setek szybkich połączeń (m.in. pętla
+  572 × `read_memory` = 572 połączenia); potem zwracał EOF/pustą odpowiedź. Podobny
+  objaw wcześniej, gdy freeze otwierał nowe połączenie co tick. Po restarcie PS4 i
+  ponownym wczytaniu NG port działał.
+- Bloki statystyk zmieniały adresy/wartości między odczytami; zapisy w stary adres
+  trafiały w śmieciowe wartości. Po takich zapisach obserwowano crash i „białych” wrogów.
+- Przy `HP = 0` gra nie przyjmowała obrażeń; przy małym dodatnim HP obrażenia i
+  regeneracja działały. Unholy Vespers utrzymywał pierścień mimo zmian cooldown/duration.
+- Część mapowań pól była błędna (np. „Moc” trafiła w Prędkość ruchu, „Odnawianie” w
+  Odzyskiwanie); „Moc” ma osobne pole surowe i wyliczone.
+
+## 2. Hipotezy (nieweryfikowane)
+
+Brak logów klog/ps4debug i kontrolowanych testów:
+
+- flood połączeń jako wyłączna przyczyna zablokowania portu 744 (możliwe też wyczerpanie
+  zasobów lub błąd NG),
+- zapisy w zwolnione bloki jako wyłączna przyczyna crasha/białych wrogów,
+- „HP = 0 zawsze daje invulnerability” (obserwacja z tej wersji, nie potwierdzony kod).
+
+## 3. Zasady ostrożności
+
+- Nie pętlić setek wywołań MCP (używać jednego skanu/skryptu z jednym połączeniem).
+- Walidować wartości z panelem przed zapisem i przerywać przy śmieciach.
+- Nie freeze'ować statystyk; sprawdzać nowe adresy po restarcie.
+- Trzymać się granic gry: Moc ≤ ~10, Odnawianie ≥ ~0.1, bez skrajnego Obszaru/Klątwy.
+- Freeze tylko potwierdzonych, stabilnych obiektów (max 4, zawsze z `freeze_stop`).
 
 ## Wersja
 
-- `0.2.0` — `pyproject.toml`, `ps4mem_mcp/__init__.py`, `CHANGELOG.md`.
-- Testy końcowe: `python3 -m unittest discover -s tests -v` → 32 testy OK.
+- `0.3.0` (2026-12-30, na polecenie „Najważniejsze by to działało stabilnie”):
+  jeden trwały klient główny + circuit breaker (3 błędy / 60 s) + `expected_before`
+  i walidacja mapy `writable` dla zapisu/freeze. Nowe testy:
+  `test_main_tools_reuse_one_connection`, `test_circuit_breaker_opens_after_three_failures`,
+  rozszerzony `test_write_memory_float_and_hex_verified`.
+- Testy końcowe: `python3 -m unittest discover -s tests -v` → 34 testy OK.
+- 0.3.0 zapisane na `main` (checkpoint przed 0.4.0).
 - Narzędzia (12): `status`, `processes`, `maps`, `read_memory`, `write_memory`,
   `freeze_start`, `freeze_stop`, `freeze_list`, `scan_start`, `scan_filter`,
   `scan_results`, `scan_close`.

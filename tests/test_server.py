@@ -199,6 +199,18 @@ class McpServerTests(unittest.TestCase):
             raw = payload(mcp.call("write_memory", {"process": 42, "address": "0x1200", "type": "hex", "value": "de ad be ef"}))
             self.assertEqual(raw["after"], "deadbeef")
             self.assertTrue(raw["verified"])
+            guarded = payload(mcp.call("write_memory", {
+                "address": "0x1100", "type": "float", "value": 42, "expected_before": 100,
+            }))
+            self.assertEqual(guarded["after"], 42.0)
+            self.assertTrue(guarded["verified"])
+            mismatch = mcp.call("write_memory", {
+                "address": "0x1100", "type": "float", "value": 7, "expected_before": 999,
+            })
+            self.assertTrue(mismatch.get("isError"))
+            self.assertIn("expected_before", mismatch["content"][0]["text"])
+            unchanged = payload(mcp.call("read_memory", {"address": "0x1100", "length": 4, "type": "float"}))
+            self.assertEqual(unchanged["value"], 42.0)
             for arguments in (
                 {"address": "0x1100", "type": "hex", "value": "abc"},
                 {"address": "0x1100", "type": "hex", "value": "zz"},
@@ -209,6 +221,32 @@ class McpServerTests(unittest.TestCase):
                     bad = mcp.call("write_memory", arguments)
                     self.assertTrue(bad.get("isError"), bad)
                     self.assertIn("MCP error -32602", bad["content"][0]["text"])
+
+    def test_main_tools_reuse_one_connection(self):
+        with make_fake() as fake:
+            mcp = McpClient(fake.port)
+            self.addCleanup(mcp.close)
+            self.assertTrue(payload(mcp.call("status"))["ok"])
+            self.assertEqual(len(payload(mcp.call("processes"))["items"]), 2)
+            payload(mcp.call("read_memory", {"address": "0x1100", "length": 4, "type": "float"}))
+            self.assertEqual(fake.connection_count, 1)
+
+    def test_circuit_breaker_opens_after_three_failures(self):
+        probe = FakePs4Debug().start()
+        closed_port = probe.port
+        probe.stop()
+        mcp = McpClient(closed_port)
+        self.addCleanup(mcp.close)
+        for _ in range(3):
+            data = payload(mcp.call("status"))
+            self.assertFalse(data["ok"])
+            self.assertNotIn("circuit breaker", data["error"])
+        blocked = payload(mcp.call("status"))
+        self.assertFalse(blocked["ok"])
+        self.assertIn("circuit breaker", blocked["error"])
+        other = mcp.call("processes")
+        self.assertTrue(other.get("isError"))
+        self.assertIn("circuit breaker", other["content"][0]["text"])
 
     def test_freeze_start_writes_periodically_and_stop(self):
         with make_fake() as fake:

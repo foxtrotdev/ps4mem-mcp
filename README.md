@@ -80,8 +80,8 @@ nie ciche przycięcie.
 | `processes` | lista `{pid, name, title_id?}`; opcjonalny `filter`. |
 | `maps` | mapy procesu (`process?`, `scope` = `writable`/`readable`/`all`, `module?`, `limit?` ≤ 500). Domyślnie `writable`. |
 | `read_memory` | odczyt `address`, `length` 1..65536 B, `type` = `hex`/`u8`..`i64`/`float`/`double`; `hex` to podgląd max 256 B (`truncated`). |
-| `write_memory` | zapis `address`, `type`, `value`: dla typu liczbowego liczba/string (`u64`/`i64` string, float/double liczba), dla `hex` string hex; max 4096 B. Odczytuje `before`/`after` i zwraca `verified` (zgodność odczytu po zapisie). |
-| `freeze_start` | `address`, `type`, `value`, opcjonalnie `process`, `interval_ms` 50..5000 (domyślnie 200). Weryfikuje pierwszy zapis i uruchamia wątek nadpisujący wartość na **jednym trwałym połączeniu**; zwraca `freeze_id`. Limit 4 aktywnych freeze (każdy zajmuje 1 slot ps4debug). |
+| `write_memory` | zapis `address`, `type`, `value`: dla typu liczbowego liczba/string (`u64`/`i64` string, float/double liczba), dla `hex` string hex; max 4096 B. Odczytuje `before`/`after` i zwraca `verified` (zgodność odczytu po zapisie). Opcjonalny `expected_before` (ten sam format co `value`) przerywa zapis, jeśli obecna wartość się nie zgadza. Wymaga mapy `writable`. |
+| `freeze_start` | `address`, `type`, `value`, opcjonalnie `process`, `expected_before`, `interval_ms` 50..5000 (domyślnie 200). Weryfikuje pierwszy zapis i uruchamia wątek nadpisujący wartość na **jednym trwałym połączeniu**; zwraca `freeze_id`. Limit 4 aktywnych freeze (każdy zajmuje 1 slot ps4debug). |
 | `freeze_stop` | `freeze_id` → zatrzymuje wątek; zwraca `stopped`, `writes`, `errors`, `last_error`. |
 | `freeze_list` | Lista freeze w procesie MCP (`active`, `items` z `running`, `writes`, `errors`, `last_error`, `started_s`). |
 | `scan_start` | pierwszy skan: `value_type`, `compare` ∈ `exact`/`bigger_than`/`smaller_than`/`between`, `value` (+ `extra` dla `between`), opcjonalnie `process`, `scope`, `module`, `range_start`, `range_end`, `aligned` (domyślnie `true`). Zwraca `scan_id`, liczbę kandydatów, `bytes_scanned`, `skipped_bytes`, `elapsed_s`, próbkę 20 wyników. |
@@ -123,7 +123,7 @@ skan pierwszy (typy, wyrównanie, zakresy, `skipped_bytes`, limit kandydatów), 
 flow skanu, `write_memory` float/hex z weryfikacją, `freeze_start`/`freeze_stop`/
 `freeze_list` z nadpisywaniem w tle i limitem połączeń, `float exact` dla wartości
 zaokrąglonych do float32, `u64` jako string, auto-wybór gry z pominięciem homebrew
-`SSTH`/`ITEM`) — łącznie 32 testy.
+`SSTH`/`ITEM`, trwałe połączenie i circuit breaker, `expected_before`) — łącznie 34 testy.
 
 ## Weryfikacja live (29.12.2026)
 
@@ -149,51 +149,77 @@ restart PS4 i ponowne wczytanie payloadu. Po poprawce (persistent connection) li
 nowy run PID 71, HP `0x2c4cd8700`, freeze `eef0d9b5` (`interval_ms:200`) po 7.3 s miał
 `writes=36, errors=0, running=true`, a odczyt HP = `5000.0`.
 
-## Wnioski z sesji live (30.12.2026) — zasady bezpieczeństwa
+## Bezpieczniki w wersji 0.3.0
 
-Te punkty wynikają z realnych awarii i **trzeba ich przestrzegać**:
+- **Jeden trwały klient ps4debug** dla wszystkich zwykłych narzędzi (`status`, `processes`,
+  `maps`, `read_memory`, `write_memory`, `scan_*`, start `freeze_start`) — połączenie jest
+  współdzielone i blokowane, więc pętla wywołań MCP nie otwiera już nowego gniazda na każdy
+  odczyt. Freeze mają własne trwałe połączenia (max 4).
+- **Circuit breaker**: po 3 błędach połączenia/zamkniętych gniazdach narzędzia przez 60 s
+  nie próbują łączyć się z portem 744; zwracają komunikat o restarcie PS4 i ponownym
+  wczytaniu NG.
+- **`expected_before`** (opcjonalny w `write_memory`/`freeze_start`) — zapis tylko, gdy
+  bieżąca wartość równa się oczekiwanej; dodatkowo sprawdzane jest, że adres leży w mapie
+  `writable`.
+- Nadal obowiązuje zasada: **nie robić setek wywołań narzędzi w pętli** — bezpieczniki
+  chronią przed skutkami, ale nie zastępują rozsądku.
 
-1. **Nie otwierać setek krótkich połączeń do ps4debug-NG.** Każde narzędzie MCP
-   (`read_memory`, `write_memory`, `status` itd.) otwiera własne połączenie na czas
-   wywołania. Pętla po 572 kandydatach (`read_memory` × 572) zapchała accept-loop NG
-   (8 slotów klientów, pętla akceptacji ze snem 250 ms) — port 744 zaczął zamykać nowe
-   połączenia (EOF) i potrzebny był restart PS4. Do wielu odczytów używać jednego skanu /
-   jednego skryptu z jednym połączeniem, nigdy pętli tool-call po setkach adresów.
-   Objaw „połączenie zamknięte / pusta odpowiedź z 744” = NG zapchane → restart PS4.
-2. **Blok `PlayerModifierStats` jest ulotny.** Gra tworzy nowe kopie/przestawia blok przy
-   level-upie/zmianach itemów; stary adres staje się śmieciem, a zapis/freeze w niego
-   uszkadza grę (glitch „białych” wrogów, crash). Przed każdym zapisem porównać aktualne
-   wartości pól z panelem statystyk; jeśli wartości są śmieciowe (np. `-9e36`) — **przerwać**,
-   nie zapisywać. Nie freeze'ować pól statystyk.
-3. **Nie zgadywać pól dla nowych runów.** Po restarcie/nowym runie adresy HP, statystyk
-   i bloków są inne; najpierw skan (np. `133.1` / `200` / wartość Max Health z panelu),
-   potem weryfikacja wzorca/kontekstu, dopiero potem zapis.
-4. **`HP = 0` nie zabija** — gra traktuje `hp <= 0` jako już martwego i pomija obrażenia
-   (nie da się wtedy zginąć). Do wymuszenia śmierci trzeba małego dodatniego HP, ale
-   stały pierścień Unholy Vespers z knockbackiem potrafi całkowicie odciąć wrogów.
-5. **Nie przekraczać granic gry**: Moc ma cap ~`10`, Odnawianie min ~`0.1`, Pancerz
-   pokazuje cap ~`+50`; Klątwa zwiększa trudność (nie „boost”); wartości typu
-   `Obszar 0.01`, `Odnawianie 100`, `Klątwa 100`, `Moc 0.01` psują balans/efekty.
-6. **Freeze tylko stabilnych obiektów** (HP w obiekcie postaci po potwierdzeniu) i zawsze
-   z możliwością `freeze_stop`; limit 4 aktywnych, każdy trzyma jedno trwałe połączenie.
-   Freeze nie przetrwa restartu procesu MCP ani nowego runu.
-7. **Python**: MCP musi być uruchamiany przez `bin/ps4mem-mcp` (`#!/usr/bin/python3`,
-   Apple Python 3.9). Python z `uv`/Homebrew (3.12–3.15) łączył się do 744, ale nie
-   odbierał odpowiedzi z PS4 (timeout).
-8. **Payload**: `ps4debug-NG v1.3.5` przez GoldHEN BinLoader 9090 (nie testować 9090
-   pustym połączeniem); po restarcie PS4 wczytać ponownie. `ps4debug v1.1.19` nie
-   zwalniał slotów po zamknięciu gniazda — klient wysyła teraz `cmd=0` przy `close()`.
+## 1. Fakty zaobserwowane (30.12.2026)
+
+To są rzeczy widziane w działaniu — bez przypisywania im przyczyny:
+
+- Port 744 `ps4debug-NG` odpowiadał, dopóki nie wykonano serii setek szybkich połączeń
+  (m.in. pętla 572 wywołań `read_memory`, każde = nowe połączenie). Po tym port zwracał
+  pustą odpowiedź/EOF. Wcześniej podobny objaw wystąpił, gdy freeze otwierał nowe
+  połączenie co tick. Po restarcie PS4 i ponownym wczytaniu NG port działał.
+- Blok statystyk gracza zmieniał adres/wartości między odczytami; zapisy w stary adres
+  trafiały w śmieciowe wartości. Po takich zapisach obserwowano crash gry oraz „białych”
+  wrogów, którzy nie ginęli.
+- Przy `HP = 0` gra nie przyjmowała obrażeń (nie dało się zginąć); przy małym dodatnim HP
+  obrażenia i regeneracja działały. Unholy Vespers utrzymywał pierścień mimo zmian
+  cooldown/duration.
+- Python z `uv`/Homebrew (3.12–3.15) łączył się do 744, ale nie odbierał odpowiedzi
+  (timeout); Apple `/usr/bin/python3` (3.9) działał stabilnie.
+- Niektóre przypisania pól okazały się błędne (np. zmiana „Mocy” zmieniła Prędkość ruchu,
+  zmiana „Odnawiania” zmieniła Odzyskiwanie).
+
+## 2. Hipotezy (nieweryfikowane)
+
+Brak logów `klog`/`ps4debug` i kontrolowanych testów, więc poniższe są tylko
+wyjaśnieniami roboczymi:
+
+- flood połączeń jako wyłączna przyczyna zablokowania portu 744 (możliwe też
+  wyczerpanie zasobów lub błąd NG),
+- zapisy w zwolnione bloki pamięci jako wyłączna przyczyna crasha i „białych” wrogów,
+- `HP = 0` zawsze daje invulnerability — wynika to tylko z zachowania tej wersji gry.
+
+## 3. Zasady ostrożności (do przestrzegania niezależnie od przyczyny)
+
+1. Nie robić setek wywołań narzędzi w pętli; do wielu odczytów używać jednego skanu /
+   jednego skryptu z jednym połączeniem. Objaw „pusta odpowiedź/EOF z 744”: zrestartować
+   PS4 i ponownie wczytać payload.
+2. Przed zapisem porównać aktualne wartości pól z panelem statystyk; przy śmieciowych
+   wartościach (np. `-9e36`) przerwać. Nie freeze'ować pól statystyk.
+3. Po restarcie/nowym runie adresy są inne — najpierw skan i weryfikacja kontekstu, potem
+   zapis; przy nowym uruchomieniu nie zgadywać offsetów.
+4. Nie przekraczać granic gry: Moc ~max `10`, Odnawianie ~min `0.1`, Pancerz ~cap `+50`;
+   Klątwa to utrudnienie, nie boost; skrajne wartości (`Obszar 0.01`, `Klątwa 100`,
+   `Moc 0.01`) psują balans/efekty.
+5. Freeze tylko po potwierdzeniu, że adres należy do żywego obiektu; limit 4, każde na
+   własnym trwałym połączeniu, zawsze z `freeze_stop`. Freeze nie przetrwa restartu MCP
+   ani nowego runu.
+6. Payload `ps4debug-NG v1.3.5` przez GoldHEN BinLoader 9090 (nie testować 9090 pustym
+   połączeniem); po restarcie PS4 wczytać ponownie.
 
 ## Stan końcowy sesji 30.12.2026 (nieukończone zadania)
 
-- Ostatni żywy run (PID 217, `CUSA47783`) miał ustawione eksperymentalnie statystyki i HP;
-  po serii zmian i próbie znalezienia nowego runa (Max Health 200 z panelu) port 744
-  `ps4debug-NG` został ponownie zapchany setkami połączeń diagnostycznych i **wymaga
-  restartu PS4 + ponownego wczytania NG**.
+- Ostatni znany stan: port 744 `ps4debug-NG` zwracał EOF po serii setek połączeń
+  diagnostycznych — **wymaga restartu PS4 + ponownego wczytania NG** (to fakt
+  zaobserwowany; przyczyna nie jest w 100% ustalona).
 - W nowym runie (Max Health 200) **nie udało się** jeszcze ustawić HP/Max Health 5 000 000
-  ani boostów — przerwane przez zablokowanie NG. Nie wykonano żadnych zapisów w tym runie
-  poza odczytami.
+  ani boostów — przerwane przez zablokowanie NG. Nie wykonano zapisów w tym runie poza
+  odczytami.
 - Nie udało się namierzyć pól: `Magnes` (200→47), `Revivals` (EggDouble), poziomów
   itemów (Księga/Unholy Vespers), ani rozdzielić `Greed`/`Curse` w starym bloku.
 - Nie udało się usunąć glitcha „białych” wrogów w starym runie bez restartu gry.
-- Nowe repo Git: commit `0.2.0` na gałęzi `main` (patrz `git log`).
+- Git: `main` — `0.3.0` z bezpiecznikami jest zapisane w historii (patrz `git log`).
