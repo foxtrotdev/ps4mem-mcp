@@ -1,56 +1,68 @@
 # Changelog
 
+## 0.5.0 — 2026-12-30
+
+- Translated the repository to English: README, project documentation, MCP tool
+  descriptions, error messages, docstrings and test comments/expectations. No protocol
+  or functional behavior changes beyond message language.
+- Error prefix changed from localized text to `ps4mem error: ...`; validation errors
+  still use `MCP error -32602: ...`.
+- Kept the existing 40-test `unittest` suite green.
+
 ## 0.4.0 — 2026-12-30
 
-- **`diagnostics`** — monitoring bez łączenia z PS4: liczniki `tool_calls`/`tool_errors`/
+- **`diagnostics`** — monitoring without connecting to the PS4: `tool_calls`/`tool_errors`/
   `connection_attempts`/`connection_failures`/`breaker_trips`/`writes`/`undo_restores`/
-  `rate_limited`, stan połączenia głównego, circuit breaker, limity narzędzi, aktywne
-  freeze, liczba wpisów undo, ostatnie 20 błędów.
-- **Rate limit** narzędzi: domyślnie max 120 wywołań na 10 s (`PS4MEM_RATE_LIMIT`,
-  `PS4MEM_RATE_WINDOW`); po przekroczeniu zwraca błąd bez otwierania połączenia; `diagnostics`
-  jest wyłączony z limitu. Test `test_rate_limit_blocks_tool_storm`.
-- **`read_many`** — odczyt do 64 adresów (łącznie max 65 536 B) na jednym połączeniu,
-  zamiennik pętli `read_memory`. Test `test_read_many_multiple_items_single_connection`.
-- **`undo_last`** — przywraca poprzednie bajty ostatniego zapisu z historii (max 50),
-  tylko po sprawdzeniu procesu, mapy `writable`, braku aktywnego freeze na adresie i
-  równości obecnych bajtów z zapisanymi. Test `test_write_undo_last_restores_previous_value`.
-- **`freeze_start` `ttl_s`** — opcjonalny auto-stop po sekundach; `freeze_list` pokazuje
+  `rate_limited` counters, main connection state, circuit breaker, tool limits, active
+  freezes, undo entry count and the last 20 errors.
+- **Tool rate limit**: default max 120 calls per 10 s (`PS4MEM_RATE_LIMIT`,
+  `PS4MEM_RATE_WINDOW`); exceeding it returns an error without opening a connection;
+  `diagnostics` is excluded from the limit. Test `test_rate_limit_blocks_tool_storm`.
+- **`read_many`** — read up to 64 addresses (max 65 536 B total) over one connection,
+  replacing a loop of `read_memory`. Test `test_read_many_multiple_items_single_connection`.
+- **`undo_last`** — restores the previous bytes of the last write from history (max 50),
+  only after checking the process, `writable` map, no active freeze at the address and
+  current bytes matching written bytes. Test `test_write_undo_last_restores_previous_value`.
+- **`freeze_start` `ttl_s`** — optional auto-stop after seconds; `freeze_list` shows
   `ttl_s`, `remaining_s`, `stop_reason` (`stopped`/`ttl`/`process_changed`/`errors`).
-  Test `test_freeze_ttl_auto_stops`; bezpośredni test `expected_before` dla freeze:
+  Test `test_freeze_ttl_auto_stops`; direct `expected_before` test for freeze:
   `test_freeze_expected_before_mismatch_does_not_start`.
-- `expected_before`: tolerancja dla `float`/`double` przez `math.isclose`
-  (`rel_tol=1e-5`, `abs_tol=1e-6`; np. `0.95` vs `0.950000047`) — test w
+- `expected_before`: tolerance for `float`/`double` via `math.isclose`
+  (`rel_tol=1e-5`, `abs_tol=1e-6`; e.g. `0.95` vs `0.950000047`) — test in
   `test_write_memory_float_and_hex_verified`.
-- Razem **40 testów** `unittest`.
+- **40 `unittest` tests** total.
 
 ## 0.3.0 — 2026-12-30
 
-- **Jeden trwały klient ps4debug** dla narzędzi głównych (`_session`, blokada + reconnect);
-  narzędzia główne nie otwierają już nowego połączenia na każde wywołanie MCP (ogranicza
-  to liczbę połączeń; nie przesądza, że flood był jedyną przyczyną wcześniejszych awarii).
-- **Circuit breaker**: po 3 błędach połączenia/zamkniętych gniazdach narzędzia przez 60 s
-  nie próbują łączyć się z portem 744; komunikat mówi o restarcie PS4 i ponownym wczytaniu
-  NG (`test_circuit_breaker_opens_after_three_failures`).
-- **Bezpiecznik zapisu**: opcjonalny `expected_before` w `write_memory` i `freeze_start`
-  (zapis tylko gdy obecna wartość się zgadza) + weryfikacja, że adres leży w mapie
-  `writable` (`test_write_memory_float_and_hex_verified`).
-- Test stabilności połączenia: `test_main_tools_reuse_one_connection` (status/processes/
-  read_memory = 1 połączenie). Razem 34 testy.
+- **One persistent ps4debug client** for main tools (`_session`, lock + reconnect);
+  main tools no longer open a new connection per MCP call (this limits the number of
+  connections; it does not prove flooding was the sole cause of earlier failures).
+- **Circuit breaker**: after 3 connection/closed-socket errors, tools do not try to
+  connect to port 744 for 60 s; the message tells the user to restart the PS4 and reload
+  the NG payload (`test_circuit_breaker_opens_after_three_failures`).
+- **Write guard**: optional `expected_before` in `write_memory` and `freeze_start`
+  (write only when the current value matches) + verification that the address lies in a
+  `writable` map (`test_write_memory_float_and_hex_verified`).
+- Connection reuse test: `test_main_tools_reuse_one_connection` (status/processes/
+  read_memory = 1 connection). 34 tests total.
 
 ## 0.2.0 — 2026-12-30
 
-- Dodano zapis pamięci: `write_memory` (`CMD_PROC_WRITE`), odczyt `before`/`after` i `verified`.
-- Dodano `freeze_start` / `freeze_stop` / `freeze_list` (wątek w tle na jednym trwałym połączeniu,
-  interwał 50–5000 ms, limit 4 aktywnych freeze).
-- Poprawiono zamykanie klienta (`cmd=0`), żeby ps4debug zwalniał slot klienta.
-- Poprawiono auto-wybór procesu gry (pomija homebrew `SSTH`/`ITEM`).
-- Launcher `bin/ps4mem-mcp` używa Apple `/usr/bin/python3` (Python z uv/Homebrew nie odbierał
-  odpowiedzi z PS4 na tym Macu).
-- `float`/`double` w skanie normalizowane do reprezentacji float32/float64 (`exact 133.1` działa).
-- Dodano testy: 32 testy `unittest` (protokół, skan, filtry, MCP, zapis, freeze, lista freeze).
-- Uzupełniono README/PLAN o wnioski z sesji live i ograniczenia bezpieczeństwa.
+- Added memory writes: `write_memory` (`CMD_PROC_WRITE`), `before`/`after` reads and
+  `verified`.
+- Added `freeze_start` / `freeze_stop` / `freeze_list` (background thread on one
+  persistent connection, interval 50–5000 ms, max 4 active freezes).
+- Fixed client shutdown (`cmd=0`) so ps4debug releases the client slot.
+- Fixed game process auto-selection (skips `SSTH`/`ITEM` homebrew).
+- Launcher `bin/ps4mem-mcp` uses Apple `/usr/bin/python3` (Python from uv/Homebrew did
+  not receive responses from the PS4 on this Mac).
+- `float`/`double` scan values normalized to float32/float64 representation (`exact 133.1`
+  works).
+- Added tests: 32 `unittest` tests (protocol, scan, filters, MCP, write, freeze, freeze
+  list).
+- Updated README/PLAN with live-session findings and safety limits.
 
 ## 0.1.0 — 2026-12-29
 
-- Pierwsza wersja read-only: `status`, `processes`, `maps`, `read_memory`,
+- First read-only version: `status`, `processes`, `maps`, `read_memory`,
   `scan_start`, `scan_filter`, `scan_results`, `scan_close`.

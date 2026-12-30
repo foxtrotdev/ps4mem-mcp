@@ -91,8 +91,8 @@ class Ps4DebugClient:
             sock = socket.create_connection((self.host, self.port), timeout=self.timeout)
         except OSError as error:
             raise Ps4DebugUnavailable(
-                f"ps4debug nie odpowiada na {self.host}:{self.port} ({error}); "
-                "wczytaj payload ps4debug (port 744) przez GoldHEN BinLoader i nie testuj portu 9090"
+                f"ps4debug is not responding at {self.host}:{self.port} ({error}); "
+                "load the ps4debug payload (port 744) through GoldHEN BinLoader and do not test port 9090"
             ) from error
         sock.settimeout(self.timeout)
         try:
@@ -141,27 +141,27 @@ class Ps4DebugClient:
 
     def _send(self, cmd: int, fields: bytes = b"") -> None:
         if self._sock is None:
-            raise Ps4DebugUnavailable("brak połączenia z ps4debug")
+            raise Ps4DebugUnavailable("not connected to ps4debug")
         packet = struct.pack("<III", PACKET_MAGIC, cmd, len(fields)) + fields
         try:
             self._sock.sendall(packet)
         except OSError as error:
             self._abort()
-            raise Ps4DebugUnavailable(f"ps4debug: błąd wysyłania ({error})") from error
+            raise Ps4DebugUnavailable(f"ps4debug: send error ({error})") from error
 
     def _recv_exact(self, length: int) -> bytes:
         if self._sock is None:
-            raise Ps4DebugUnavailable("brak połączenia z ps4debug")
+            raise Ps4DebugUnavailable("not connected to ps4debug")
         data = bytearray()
         while len(data) < length:
             try:
                 chunk = self._sock.recv(min(length - len(data), 1 << 16))
             except OSError as error:
                 self._abort()
-                raise Ps4DebugUnavailable(f"ps4debug: błąd odczytu ({error})") from error
+                raise Ps4DebugUnavailable(f"ps4debug: read error ({error})") from error
             if not chunk:
                 self._abort()
-                raise Ps4DebugUnavailable("ps4debug zamknął połączenie")
+                raise Ps4DebugUnavailable("ps4debug closed the connection")
             data += chunk
         return bytes(data)
 
@@ -180,7 +180,7 @@ class Ps4DebugClient:
 
     def processes(self) -> list[ProcessInfo]:
         self._send(CMD_PROC_LIST)
-        self._status("lista procesów")
+        self._status("process list")
         count = self._u32()
         data = self._recv_exact(36 * count)
         result = []
@@ -193,7 +193,7 @@ class Ps4DebugClient:
 
     def process_info(self, pid: int) -> ProcessInfo:
         self._send(CMD_PROC_INFO, struct.pack("<I", pid))
-        self._status(f"info procesu {pid}")
+        self._status(f"process info {pid}")
         data = self._recv_exact(188)
         return ProcessInfo(
             pid=struct.unpack_from("<I", data, 0)[0],
@@ -205,7 +205,7 @@ class Ps4DebugClient:
 
     def maps(self, pid: int) -> list[MemoryMap]:
         self._send(CMD_PROC_MAPS, struct.pack("<I", pid))
-        self._status(f"mapy procesu {pid}")
+        self._status(f"process maps {pid}")
         count = self._u32()
         data = self._recv_exact(58 * count)
         result = []
@@ -219,26 +219,26 @@ class Ps4DebugClient:
 
     def read(self, pid: int, address: int, length: int) -> bytes:
         if length < 0 or length > MAX_READ_CHUNK:
-            raise ValueError(f"odczyt musi mieć 0..{MAX_READ_CHUNK} bajtów")
+            raise ValueError(f"read length must be 0..{MAX_READ_CHUNK} bytes")
         if length == 0:
             return b""
         self._send(CMD_PROC_READ, struct.pack("<IQI", pid, address, length))
-        self._status(f"odczyt {address:#x}")
+        self._status(f"read {address:#x}")
         return self._recv_exact(length)
 
     def write(self, pid: int, address: int, data: bytes | bytearray) -> None:
         if not isinstance(data, (bytes, bytearray)):
-            raise ValueError("dane zapisu muszą być bajtami")
+            raise ValueError("write data must be bytes")
         payload = bytes(data)
         if len(payload) < 1 or len(payload) > MAX_WRITE_CHUNK:
-            raise ValueError(f"zapis musi mieć 1..{MAX_WRITE_CHUNK} bajtów")
+            raise ValueError(f"write length must be 1..{MAX_WRITE_CHUNK} bytes")
         self._send(CMD_PROC_WRITE, struct.pack("<IQI", pid, address, len(payload)))
-        self._status(f"zapis {address:#x} (gotowość)")
+        self._status(f"write {address:#x} (ready)")
         if self._sock is None:
-            raise Ps4DebugUnavailable("brak połączenia z ps4debug")
+            raise Ps4DebugUnavailable("not connected to ps4debug")
         try:
             self._sock.sendall(payload)
         except OSError as error:
             self._abort()
-            raise Ps4DebugUnavailable(f"ps4debug: błąd wysyłania danych zapisu ({error})") from error
-        self._status(f"zapis {address:#x} (weryfikacja)")
+            raise Ps4DebugUnavailable(f"ps4debug: write data send error ({error})") from error
+        self._status(f"write {address:#x} (verify)")

@@ -41,7 +41,7 @@ PROTOCOL_VERSION = "2025-11-25"
 
 _PROCESS_SCHEMA = {
     "oneOf": [{"type": "integer", "minimum": 1}, {"type": "string", "minLength": 1}],
-    "description": "PID albo nazwa/title_id procesu (domyślnie aktywna gra)",
+    "description": "PID or process name/title_id (defaults to the active game)",
 }
 _NUMBER_OR_STRING = {
     "oneOf": [{"type": "number"}, {"type": "string", "minLength": 1}],
@@ -55,12 +55,12 @@ _READ_MANY_MAX_TOTAL_BYTES = 65536
 TOOLS = [
     {
         "name": "status",
-        "description": "Stan połączenia z ps4debug (host, port, wersja, liczba procesów, aktywna gra). Tylko odczyt; przy braku połączenia zwraca ok=false.",
+        "description": "ps4debug connection status (host, port, version, process count, active game). Read-only; returns ok=false when unavailable.",
         "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
     },
     {
         "name": "processes",
-        "description": "Lista procesów PS4 z pid, nazwą i title_id (opcjonalny filtr tekstowy). Tylko odczyt.",
+        "description": "List PS4 processes with pid, name and title_id (optional text filter). Read-only.",
         "inputSchema": {
             "type": "object",
             "properties": {"filter": {"type": "string", "minLength": 1}},
@@ -69,7 +69,7 @@ TOOLS = [
     },
     {
         "name": "maps",
-        "description": "Mapy pamięci procesu: adresy, rozmiar, nazwa, uprawnienia. Domyślnie tylko mapy zapisywalne (writable). Tylko odczyt.",
+        "description": "Process memory maps: addresses, size, name, permissions. Defaults to writable maps only. Read-only.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -83,7 +83,7 @@ TOOLS = [
     },
     {
         "name": "read_memory",
-        "description": "Odczyt pamięci procesu (max 65536 B; hex to podgląd max 256 B). Opcjonalny type dekoduje pierwszą wartość. Tylko odczyt.",
+        "description": "Read process memory (max 65536 B; hex preview is max 256 B). Optional type decodes the first value. Read-only.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -98,7 +98,7 @@ TOOLS = [
     },
     {
         "name": "read_many",
-        "description": "Odczyt wielu adresów na jednym połączeniu (max 64 pozycji, łącznie max 65536 B). Zamiennik pętli read_memory; każdy element ma address, opcjonalnie length i type.",
+        "description": "Read multiple addresses over one connection (max 64 items, max 65536 B total). Replacement for a read_memory loop; each item has address, optional length and type.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -125,7 +125,7 @@ TOOLS = [
     },
     {
         "name": "write_memory",
-        "description": "Zapis wartości do pamięci procesu (max 4096 B): type=u8..i64 z value liczbą lub stringiem, type=float/double z value liczbą, type=hex z value hex. Odczytuje przed/po i weryfikuje zapis. Używaj świadomie, tylko lokalny single-player.",
+        "description": "Write a value to process memory (max 4096 B): type=u8..i64 takes a number or string, type=float/double takes a number, type=hex takes a hex string. Reads before/after and verifies the write. Use consciously, local single-player only.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -135,7 +135,7 @@ TOOLS = [
                 "value": _NUMBER_OR_STRING,
                 "expected_before": {
                     **_NUMBER_OR_STRING,
-                    "description": "Bezpiecznik: zapis tylko jeśli obecna wartość (w tym samym formacie co value) się zgadza",
+                    "description": "Guard: write only if the current value (same format as value) matches",
                 },
             },
             "required": ["address", "type", "value"],
@@ -144,7 +144,7 @@ TOOLS = [
     },
     {
         "name": "freeze_start",
-        "description": "Rozpoczyna zamrożenie wartości: najpierw weryfikuje zapis, potem wątek w tle nadpisuje adres co interval_ms (50..5000, domyślnie 200). Opcjonalny expected_before i ttl_s (auto-stop po sekundach). Działa tylko w procesie MCP; zwraca freeze_id do freeze_stop.",
+        "description": "Start freezing a value: first verifies the write, then a background thread rewrites the address every interval_ms (50..5000, default 200). Optional expected_before and ttl_s (auto-stop after seconds). Lives only in the MCP process; returns freeze_id for freeze_stop.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -154,14 +154,14 @@ TOOLS = [
                 "value": _NUMBER_OR_STRING,
                 "expected_before": {
                     **_NUMBER_OR_STRING,
-                    "description": "Bezpiecznik: freeze tylko jeśli obecna wartość (w tym samym formacie co value) się zgadza",
+                    "description": "Guard: freeze only if the current value (same format as value) matches",
                 },
                 "interval_ms": {"type": "integer", "minimum": 50, "maximum": 5000, "default": 200},
                 "ttl_s": {
                     "type": "integer",
                     "minimum": 1,
                     "maximum": 86400,
-                    "description": "Opcjonalny auto-stop po tylu sekundach",
+                    "description": "Optional auto-stop after this many seconds",
                 },
             },
             "required": ["address", "type", "value"],
@@ -170,7 +170,7 @@ TOOLS = [
     },
     {
         "name": "freeze_stop",
-        "description": "Zatrzymuje zamrożenie o podanym freeze_id; zwraca liczbę zapisów, błędów i ostatni błąd.",
+        "description": "Stop the freeze with the given freeze_id; returns write count, errors and last error.",
         "inputSchema": {
             "type": "object",
             "properties": {"freeze_id": {"type": "string", "minLength": 1}},
@@ -180,22 +180,22 @@ TOOLS = [
     },
     {
         "name": "freeze_list",
-        "description": "Lista freeze w procesie MCP: aktywne i zatrzymane, z zapisami, błędami, last_error i znacznikiem running.",
+        "description": "List freezes in the MCP process: active and stopped, with writes, errors, last_error and running flag.",
         "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
     },
     {
         "name": "undo_last",
-        "description": "Cofa ostatni zapis z historii (write_memory / pierwszy zapis freeze_start), jeśli proces się zgadza i obecne bajty są równe zapisanym. Zwraca przywróconą wartość i ile wpisów zostało.",
+        "description": "Undo the last write from history (write_memory / first write of freeze_start) if the process matches and current bytes equal written bytes. Returns restored value and remaining entries.",
         "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
     },
     {
         "name": "diagnostics",
-        "description": "Monitoring MCP: liczniki wywołań/błędów, stan połączenia głównego, circuit breaker, limity narzędzi, aktywne freeze i ostatnie błędy. Nie łączy się z PS4.",
+        "description": "MCP monitoring: call/error counters, main connection state, circuit breaker, tool limits, active freezes and recent errors. Does not connect to PS4.",
         "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
     },
     {
         "name": "scan_start",
-        "description": "Pierwszy skan pamięci wartości liczbowej (exact/bigger_than/smaller_than/between). Domyślnie mapy writable, wyrównanie do rozmiaru typu. Zwraca scan_id i próbkę kandydatów.",
+        "description": "First scan for a numeric memory value (exact/bigger_than/smaller_than/between). Defaults to writable maps and alignment to the type size. Returns scan_id and a sample of candidates.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -216,7 +216,7 @@ TOOLS = [
     },
     {
         "name": "scan_filter",
-        "description": "Kolejny skan po adresach kandydatów: exact/bigger_than/smaller_than/between/increased/decreased/changed/unchanged/increased_by/decreased_by. Sprawdza ten sam proces; błąd zostawia poprzedni stan.",
+        "description": "Filter scan candidates: exact/bigger_than/smaller_than/between/increased/decreased/changed/unchanged/increased_by/decreased_by. Checks the same process; an error leaves the previous state intact.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -231,7 +231,7 @@ TOOLS = [
     },
     {
         "name": "scan_results",
-        "description": "Strona wyników aktywnego skanu (offset/limit, max 200). Czyta tylko zapisany stan, bez łączenia z konsolą.",
+        "description": "Page through active scan results (offset/limit, max 200). Reads saved state only, without connecting to the console.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -245,7 +245,7 @@ TOOLS = [
     },
     {
         "name": "scan_close",
-        "description": "Zamyka aktywny skan (idempotentne dla aktywnego scan_id).",
+        "description": "Close the active scan (idempotent for the active scan_id).",
         "inputSchema": {
             "type": "object",
             "properties": {"scan_id": {"type": "string", "minLength": 1}},
@@ -324,7 +324,7 @@ def _check_rate_limit() -> str | None:
         while _CALL_TIMES and _CALL_TIMES[0] < cutoff:
             _CALL_TIMES.popleft()
         if len(_CALL_TIMES) >= limit:
-            return f"rate limit: max {limit} wywołań narzędzi na {window:g} s; odczekaj chwilę"
+            return f"rate limit: max {limit} tool calls per {window:g} s; wait a moment"
         _CALL_TIMES.append(now)
     return None
 
@@ -436,8 +436,8 @@ def _breaker_error() -> str | None:
         if _BREAKER_OPEN_UNTIL > now:
             remaining = max(1, int(math.ceil(_BREAKER_OPEN_UNTIL - now)))
             return (
-                f"circuit breaker otwarty po {_BREAKER_THRESHOLD} błędach połączenia z ps4debug; "
-                f"zrestartuj PS4 i wczytaj payload NG (ponowna próba za ~{remaining} s)"
+                f"circuit breaker open after {_BREAKER_THRESHOLD} ps4debug connection errors; "
+                f"restart the PS4 and reload the NG payload (retry in ~{remaining} s)"
             )
     return None
 
@@ -514,40 +514,40 @@ def _ensure_writable(client: Ps4DebugClient, pid: int, address: int, length: int
         if entry.writable and entry.start <= address and address + length <= entry.end:
             return
     raise ToolInputError(
-        f"adres {address:#x}..{address + length:#x} nie leży w mapie writable procesu {pid}"
+        f"address {address:#x}..{address + length:#x} is not inside a writable map of process {pid}"
     )
 
 
 def _require_args(args: dict[str, Any], *, optional: set[str] = frozenset(), required: set[str] = frozenset()) -> None:
     unknown = set(args) - optional - required
     if unknown:
-        raise ToolInputError(f"nieoczekiwane pole: {sorted(unknown)[0]}")
+        raise ToolInputError(f"unexpected field: {sorted(unknown)[0]}")
     missing = required - set(args)
     if missing:
-        raise ToolInputError(f"brak wymaganego pola: {sorted(missing)[0]}")
+        raise ToolInputError(f"missing required field: {sorted(missing)[0]}")
 
 
 def _string(args: dict[str, Any], name: str, *, optional: bool = False) -> str | None:
     if name not in args:
         if optional:
             return None
-        raise ToolInputError(f"brak wymaganego pola: {name}")
+        raise ToolInputError(f"missing required field: {name}")
     value = args[name]
     if not isinstance(value, str) or not value.strip():
-        raise ToolInputError(f"{name} musi być niepustym tekstem")
+        raise ToolInputError(f"{name} must be a non-empty string")
     return value.strip()
 
 
 def _integer(args: dict[str, Any], name: str, default: int | None, *, minimum: int, maximum: int) -> int:
     if name not in args:
         if default is None:
-            raise ToolInputError(f"brak wymaganego pola: {name}")
+            raise ToolInputError(f"missing required field: {name}")
         return default
     value = args[name]
     if type(value) is not int:
-        raise ToolInputError(f"{name} musi być liczbą całkowitą")
+        raise ToolInputError(f"{name} must be an integer")
     if value < minimum or value > maximum:
-        raise ToolInputError(f"{name} poza dozwolonym zakresem")
+        raise ToolInputError(f"{name} is outside the allowed range")
     return value
 
 
@@ -556,7 +556,7 @@ def _boolean(args: dict[str, Any], name: str, default: bool) -> bool:
         return default
     value = args[name]
     if type(value) is not bool:
-        raise ToolInputError(f"{name} musi być true albo false")
+        raise ToolInputError(f"{name} must be true or false")
     return value
 
 
@@ -564,10 +564,10 @@ def _enum(args: dict[str, Any], name: str, allowed: tuple[str, ...] | list[str],
     if name not in args:
         if default is not None:
             return default
-        raise ToolInputError(f"brak wymaganego pola: {name}")
+        raise ToolInputError(f"missing required field: {name}")
     value = args[name]
     if not isinstance(value, str) or value not in allowed:
-        raise ToolInputError(f"{name} musi być jednym z: {', '.join(allowed)}")
+        raise ToolInputError(f"{name} must be one of: {', '.join(allowed)}")
     return value
 
 
@@ -577,18 +577,18 @@ def _process_arg(args: dict[str, Any]) -> int | str | None:
     value = args["process"]
     if type(value) is int:
         if value < 1:
-            raise ToolInputError("process (PID) musi być >= 1")
+            raise ToolInputError("process (PID) must be >= 1")
         return value
     if isinstance(value, str) and value.strip():
         return value.strip()
-    raise ToolInputError("process musi być PID albo niepustym tekstem")
+    raise ToolInputError("process must be a PID or a non-empty string")
 
 
 def _address_arg(args: dict[str, Any], name: str, *, optional: bool = False) -> int | None:
     if name not in args:
         if optional:
             return None
-        raise ToolInputError(f"brak wymaganego pola: {name}")
+        raise ToolInputError(f"missing required field: {name}")
     try:
         return parse_address(args[name], name)
     except ValueError as error:
@@ -624,7 +624,7 @@ def _resolve_process(client: Ps4DebugClient, process: int | str | None, *, procs
         except Ps4DebugUnavailable:
             raise
         except Ps4DebugError as error:
-            raise ToolInputError(f"nie znaleziono procesu PID {process}: {error}") from error
+            raise ToolInputError(f"process PID {process} not found: {error}") from error
     infos = _all_infos(client, procs)
     if isinstance(process, str):
         needle = process.lower()
@@ -636,9 +636,9 @@ def _resolve_process(client: Ps4DebugClient, process: int | str | None, *, procs
         if len(matches) == 1:
             return matches[0]
         if not matches:
-            raise ToolInputError(f"nie znaleziono procesu: {process}")
+            raise ToolInputError(f"process not found: {process}")
         raise ToolInputError(
-            "niejednoznaczny proces: " + ", ".join(f"{i.pid}:{i.name}:{i.title_id}" for i in matches[:5])
+            "ambiguous process: " + ", ".join(f"{i.pid}:{i.name}:{i.title_id}" for i in matches[:5])
         )
     forced = forced_title_id()
     if forced:
@@ -666,9 +666,9 @@ def _resolve_process(client: Ps4DebugClient, process: int | str | None, *, procs
     if len(matches) == 1:
         return matches[0]
     if not matches:
-        raise ToolInputError("brak aktywnego procesu gry; podaj process (PID lub nazwę/title_id)")
+        raise ToolInputError("no active game process; pass process (PID or name/title_id)")
     raise ToolInputError(
-        "wiele procesów gry; podaj process: " + ", ".join(f"{i.pid}:{i.name}:{i.title_id}" for i in matches[:5])
+        "multiple game processes; pass process: " + ", ".join(f"{i.pid}:{i.name}:{i.title_id}" for i in matches[:5])
     )
 
 
@@ -723,7 +723,7 @@ def _tool_status(args: dict[str, Any]) -> dict[str, Any]:
             "host": host,
             "port": port,
             "error": str(error),
-            "hint": "Sprawdź, czy PS4 jest włączona i ps4debug jest wczytany (port 744). Nie testuj portu 9090.",
+            "hint": "Check that the PS4 is powered on and the ps4debug payload is loaded (port 744). Do not test port 9090.",
         }
 
 
@@ -787,7 +787,7 @@ def _tool_read_memory(args: dict[str, Any]) -> dict[str, Any]:
     type_name = _enum(args, "type", ["hex", *VALUE_TYPES.keys()], default="hex")
     size = 1 if type_name == "hex" else VALUE_TYPES[type_name][1]
     if length < size:
-        raise ToolInputError(f"length musi być >= {size} dla typu {type_name}")
+        raise ToolInputError(f"length must be >= {size} for type {type_name}")
     with _session() as client:
         info = _resolve_process(client, process)
         data = client.read(info.pid, address, length)
@@ -799,35 +799,35 @@ def _tool_read_many(args: dict[str, Any]) -> dict[str, Any]:
     process = _process_arg(args)
     items = args["items"]
     if not isinstance(items, list) or not items:
-        raise ToolInputError("items musi być niepustą listą")
+        raise ToolInputError("items must be a non-empty list")
     if len(items) > _READ_MANY_MAX_ITEMS:
-        raise ToolInputError(f"items może mieć max {_READ_MANY_MAX_ITEMS} pozycji")
+        raise ToolInputError(f"items can have at most {_READ_MANY_MAX_ITEMS} entries")
     parsed = []
     total = 0
     for index, item in enumerate(items):
         if not isinstance(item, dict):
-            raise ToolInputError(f"items[{index}] musi być obiektem")
+            raise ToolInputError(f"items[{index}] must be an object")
         unknown = set(item) - {"address", "length", "type"}
         if unknown:
-            raise ToolInputError(f"nieoczekiwane pole w items[{index}]: {sorted(unknown)[0]}")
+            raise ToolInputError(f"unexpected field in items[{index}]: {sorted(unknown)[0]}")
         if "address" not in item:
-            raise ToolInputError(f"brak wymaganego pola: items[{index}].address")
+            raise ToolInputError(f"missing required field: items[{index}].address")
         try:
             address = parse_address(item["address"], f"items[{index}].address")
         except ValueError as error:
             raise ToolInputError(str(error)) from error
         length = item.get("length", 16)
         if type(length) is not int or length < 1 or length > 65536:
-            raise ToolInputError(f"items[{index}].length poza zakresem 1..65536")
+            raise ToolInputError(f"items[{index}].length is outside the range 1..65536")
         type_name = item.get("type", "hex")
         if not isinstance(type_name, str) or type_name not in ("hex", *VALUE_TYPES.keys()):
-            raise ToolInputError(f"items[{index}].type niepoprawny")
+            raise ToolInputError(f"items[{index}].type is invalid")
         size = 1 if type_name == "hex" else VALUE_TYPES[type_name][1]
         if length < size:
-            raise ToolInputError(f"items[{index}].length musi być >= {size} dla typu {type_name}")
+            raise ToolInputError(f"items[{index}].length must be >= {size} for type {type_name}")
         total += length
         if total > _READ_MANY_MAX_TOTAL_BYTES:
-            raise ToolInputError(f"łączny rozmiar odczytu > {_READ_MANY_MAX_TOTAL_BYTES} B")
+            raise ToolInputError(f"total read size > {_READ_MANY_MAX_TOTAL_BYTES} B")
         parsed.append((address, length, type_name))
     results = []
     with _session() as client:
@@ -851,16 +851,16 @@ def _tool_read_many(args: dict[str, Any]) -> dict[str, Any]:
 def _parse_write_payload(type_name: str, raw_value: Any) -> bytes:
     if type_name == "hex":
         if not isinstance(raw_value, str):
-            raise ToolInputError("value dla type=hex musi być stringiem hex")
+            raise ToolInputError("value for type=hex must be a hex string")
         text = "".join(raw_value.split())
         if text.lower().startswith("0x"):
             text = text[2:]
         if not text or len(text) % 2:
-            raise ToolInputError("value dla type=hex musi mieć parzystą liczbę znaków hex")
+            raise ToolInputError("value for type=hex must contain an even number of hex characters")
         try:
             payload = bytes.fromhex(text)
         except ValueError as error:
-            raise ToolInputError("value dla type=hex zawiera niepoprawne znaki hex") from error
+            raise ToolInputError("value for type=hex contains invalid hex characters") from error
     else:
         try:
             parsed = parse_typed_value(type_name, raw_value)
@@ -868,7 +868,7 @@ def _parse_write_payload(type_name: str, raw_value: Any) -> bytes:
             raise ToolInputError(str(error)) from error
         payload = struct.pack("<" + VALUE_TYPES[type_name][0], parsed)
     if len(payload) > 4096:
-        raise ToolInputError("write/freeze zapisuje max 4096 bajtów")
+        raise ToolInputError("write/freeze stores at most 4096 bytes")
     return payload
 
 
@@ -917,7 +917,7 @@ def _tool_write_memory(args: dict[str, Any]) -> dict[str, Any]:
             before_bytes = None
         if expected is not None and not _expected_matches(type_name, before_bytes, expected):
             raise ToolInputError(
-                f"expected_before nie zgadza się: obecna wartość to {_decode_bytes(type_name, before_bytes)}"
+                f"expected_before mismatch: current value is {_decode_bytes(type_name, before_bytes)}"
             )
         client.write(info.pid, address, payload)
         after_bytes = None
@@ -976,7 +976,7 @@ def _freeze_worker(state: _FreezeState) -> None:
                     info = client.process_info(state.pid)
                     if info.name != state.process_name or (state.title_id and info.title_id != state.title_id):
                         raise ProcessChangedError(
-                            f"proces PID {state.pid} zmienił tożsamość; freeze zatrzymany"
+                            f"process PID {state.pid} changed identity; freeze stopped"
                         )
                 client.write(state.pid, state.address, state.payload)
                 with _FREEZE_LOCK:
@@ -1041,7 +1041,7 @@ def _tool_freeze_start(args: dict[str, Any]) -> dict[str, Any]:
         )
         if active >= 4:
             raise ToolInputError(
-                "limit aktywnych freeze to 4 (każdy trzyma połączenie ps4debug); zatrzymaj któryś przez freeze_stop"
+                "active freeze limit is 4 (each holds a ps4debug connection); stop one with freeze_stop"
             )
     with _session() as client:
         info = _resolve_process(client, process)
@@ -1055,7 +1055,7 @@ def _tool_freeze_start(args: dict[str, Any]) -> dict[str, Any]:
             before_bytes = None
         if expected is not None and not _expected_matches(type_name, before_bytes, expected):
             raise ToolInputError(
-                f"expected_before nie zgadza się: obecna wartość to {_decode_bytes(type_name, before_bytes)}"
+                f"expected_before mismatch: current value is {_decode_bytes(type_name, before_bytes)}"
             )
         client.write(info.pid, address, payload)
         after_bytes = None
@@ -1066,7 +1066,7 @@ def _tool_freeze_start(args: dict[str, Any]) -> dict[str, Any]:
         except Ps4DebugError:
             after_bytes = None
     if after_bytes != payload:
-        raise ScanError("freeze_start: zapis nie przeszedł weryfikacji odczytem")
+        raise ScanError("freeze_start: write did not verify on readback")
     _record_metric("writes")
     if before_bytes is not None:
         _push_undo(info.pid, info.name, info.title_id, address, type_name, before_bytes, payload)
@@ -1150,7 +1150,7 @@ def _tool_freeze_stop(args: dict[str, Any]) -> dict[str, Any]:
     with _FREEZE_LOCK:
         state = _FREEZES.pop(freeze_id, None)
     if state is None:
-        raise ToolInputError("nieznany freeze_id")
+        raise ToolInputError("unknown freeze_id")
     with _FREEZE_LOCK:
         if state.stop_reason is None:
             state.stop_reason = "stopped"
@@ -1173,32 +1173,32 @@ def _tool_undo_last(args: dict[str, Any]) -> dict[str, Any]:
     _require_args(args)
     with _UNDO_LOCK:
         if not _UNDO_STACK:
-            raise ToolInputError("brak zapisów do cofnięcia")
+            raise ToolInputError("no writes to undo")
         entry = _UNDO_STACK[-1]
     with _FREEZE_LOCK:
         for state in _FREEZES.values():
             running = state.thread is not None and state.thread.is_alive() and not state.stop_event.is_set()
             if running and state.pid == entry["pid"] and state.address == entry["address"]:
-                raise ToolInputError("na tym adresie działa freeze; najpierw freeze_stop")
+                raise ToolInputError("a freeze is active at this address; call freeze_stop first")
     with _session() as client:
         try:
             info = client.process_info(entry["pid"])
         except Ps4DebugUnavailable:
             raise
         except Ps4DebugError as error:
-            raise ToolInputError(f"proces PID {entry['pid']} nie istnieje: {error}") from error
+            raise ToolInputError(f"process PID {entry['pid']} does not exist: {error}") from error
         if info.name != entry["process_name"] or (entry["title_id"] and info.title_id != entry["title_id"]):
-            raise ToolInputError("proces zmienił tożsamość; nie cofam zapisu")
+            raise ToolInputError("process changed identity; not undoing write")
         _ensure_writable(client, info.pid, entry["address"], len(entry["new_bytes"]))
         current = client.read(info.pid, entry["address"], len(entry["new_bytes"]))
         if current != entry["new_bytes"]:
             raise ToolInputError(
-                f"obecna wartość różni się od zapisanej ({_decode_bytes(entry['type'], current)}); nie cofam"
+                f"current value differs from the written value ({_decode_bytes(entry['type'], current)}); not undoing"
             )
         client.write(info.pid, entry["address"], entry["old_bytes"])
         after = client.read(info.pid, entry["address"], len(entry["old_bytes"]))
     if after != entry["old_bytes"]:
-        raise ScanError("undo_last: weryfikacja odczytem po cofnięciu nie przeszła")
+        raise ScanError("undo_last: readback verification after undo failed")
     with _UNDO_LOCK:
         if _UNDO_STACK and _UNDO_STACK[-1] is entry:
             _UNDO_STACK.pop()
@@ -1283,10 +1283,10 @@ def _tool_scan_start(args: dict[str, Any]) -> dict[str, Any]:
     compare = _enum(args, "compare", FIRST_COMPARES)
     value = _typed_arg(args, "value", value_type)
     if value is None:
-        raise ToolInputError("brak wymaganego pola: value")
+        raise ToolInputError("missing required field: value")
     extra = _typed_arg(args, "extra", value_type)
     if compare == "between" and extra is None:
-        raise ToolInputError("between wymaga pola extra")
+        raise ToolInputError("between requires field extra")
     scope = _enum(args, "scope", SCOPES, default="writable")
     module = _string(args, "module", optional=True)
     range_start = _address_arg(args, "range_start", optional=True)
@@ -1321,7 +1321,7 @@ def _active_scan(scan_id: str) -> ScanState:
     with _SCAN_LOCK:
         state = _SCAN_STATE
     if state is None or state.scan_id != scan_id:
-        raise ToolInputError("nieznany lub nieaktualny scan_id")
+        raise ToolInputError("unknown or stale scan_id")
     return state
 
 
@@ -1335,9 +1335,9 @@ def _tool_scan_filter(args: dict[str, Any]) -> dict[str, Any]:
     extra = _typed_arg(args, "extra", state.value_type)
     needs_value = compare in ("exact", "bigger_than", "smaller_than", "between", "increased_by", "decreased_by")
     if needs_value and value is None:
-        raise ToolInputError("brak wymaganego pola: value")
+        raise ToolInputError("missing required field: value")
     if compare == "between" and extra is None:
-        raise ToolInputError("between wymaga pola extra")
+        raise ToolInputError("between requires field extra")
     with _session() as client:
         try:
             outcome = scan_filter(client, state, compare, value, extra)
@@ -1357,7 +1357,7 @@ def _tool_scan_filter(args: dict[str, Any]) -> dict[str, Any]:
     )
     with _SCAN_LOCK:
         if _SCAN_STATE is None or _SCAN_STATE.scan_id != scan_id:
-            raise ToolInputError("skan zmienił się w trakcie operacji")
+            raise ToolInputError("scan changed during operation")
         _SCAN_STATE = new_state
     return {
         "scan_id": scan_id,
@@ -1396,7 +1396,7 @@ def _tool_scan_close(args: dict[str, Any]) -> dict[str, Any]:
         if _SCAN_STATE is None:
             return {"ok": True}
         if _SCAN_STATE.scan_id != scan_id:
-            raise ToolInputError("nieznany lub nieaktualny scan_id")
+            raise ToolInputError("unknown or stale scan_id")
         _SCAN_STATE = None
     return {"ok": True}
 
@@ -1432,7 +1432,7 @@ def _call_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
         return _tool_scan_results(args)
     if name == "scan_close":
         return _tool_scan_close(args)
-    raise ToolInputError(f"nieznane narzędzie: {name}")
+    raise ToolInputError(f"unknown tool: {name}")
 
 
 def _text_result(payload: Any, *, is_error: bool = False) -> dict[str, Any]:
@@ -1464,13 +1464,13 @@ def handle_request(message: dict[str, Any]) -> dict[str, Any] | None:
                 "capabilities": {"tools": {}},
                 "serverInfo": {"name": SERVER_NAME, "version": SERVER_VERSION},
                 "instructions": (
-                    "Serwer ps4mem czyta i skanuje pamięć PS4 przez ps4debug (port 744) oraz pozwala jawnie "
-                    "zapisać wartość przez write_memory. Zacznij od status; jeśli ok=false, sprawdź, czy PS4 "
-                    "jest włączona i payload ps4debug jest wczytany. Nie testuj portu 9090. Do znalezienia HP: "
-                    "scan_start (znana wartość), po obrażeniach scan_filter compare=decreased, potem "
-                    "scan_results/read_memory; zapis przez write_memory, a podtrzymywanie wartości przez "
-                    "freeze_start/freeze_stop/freeze_list (wątek w tle w procesie MCP, max 4 aktywne, "
-                    "opcjonalny ttl_s); monitoruj przez diagnostics, a wiele adresów czytaj przez read_many."
+                    "ps4mem reads and scans PS4 memory through ps4debug (port 744) and allows explicit "
+                    "writes through write_memory. Start with status; if ok=false, check that the PS4 "
+                    "is powered on and the ps4debug payload is loaded. Do not test port 9090. To find HP: "
+                    "scan_start (known value), then scan_filter compare=decreased after taking damage, "
+                    "then scan_results/read_memory; write with write_memory and keep a value alive with "
+                    "freeze_start/freeze_stop/freeze_list (background thread in the MCP process, max 4 "
+                    "active, optional ttl_s); monitor with diagnostics and read multiple addresses with read_many."
                 ),
             },
         }
@@ -1484,14 +1484,14 @@ def handle_request(message: dict[str, Any]) -> dict[str, Any] | None:
             return {
                 "jsonrpc": "2.0",
                 "id": request_id,
-                "result": _error_text("MCP error -32602: niepoprawne parametry tools/call"),
+                "result": _error_text("MCP error -32602: invalid tools/call parameters"),
             }
         arguments = params.get("arguments", {})
         if not isinstance(arguments, dict):
             return {
                 "jsonrpc": "2.0",
                 "id": request_id,
-                "result": _error_text("MCP error -32602: arguments musi być obiektem"),
+                "result": _error_text("MCP error -32602: arguments must be an object"),
             }
         tool_name = params["name"]
         _record_metric("tool_calls")
@@ -1505,7 +1505,7 @@ def handle_request(message: dict[str, Any]) -> dict[str, Any] | None:
                 return {
                     "jsonrpc": "2.0",
                     "id": request_id,
-                    "result": _error_text(f"Błąd ps4mem: {limited}"),
+                    "result": _error_text(f"ps4mem error: {limited}"),
                 }
         try:
             payload = _call_tool(tool_name, arguments)
@@ -1517,17 +1517,17 @@ def handle_request(message: dict[str, Any]) -> dict[str, Any] | None:
                 "result": _error_text(f"MCP error -32602: {error}"),
             }
         except (Ps4DebugError, ScanError, OSError) as error:
-            _record_error(tool_name, f"Błąd ps4mem: {error}")
+            _record_error(tool_name, f"ps4mem error: {error}")
             return {
                 "jsonrpc": "2.0",
                 "id": request_id,
-                "result": _error_text(f"Błąd ps4mem: {error}"),
+                "result": _error_text(f"ps4mem error: {error}"),
             }
         return {"jsonrpc": "2.0", "id": request_id, "result": _text_result(payload)}
     return {
         "jsonrpc": "2.0",
         "id": request_id,
-        "error": {"code": -32601, "message": f"Nieznana metoda: {method}"},
+        "error": {"code": -32601, "message": f"Unknown method: {method}"},
     }
 
 
@@ -1542,14 +1542,14 @@ def serve() -> None:
             response = {
                 "jsonrpc": "2.0",
                 "id": None,
-                "error": {"code": -32700, "message": "Niepoprawny JSON"},
+                "error": {"code": -32700, "message": "Invalid JSON"},
             }
         else:
             if not isinstance(message, dict):
                 response = {
                     "jsonrpc": "2.0",
                     "id": None,
-                    "error": {"code": -32600, "message": "Niepoprawne żądanie"},
+                    "error": {"code": -32600, "message": "Invalid request"},
                 }
             else:
                 response = handle_request(message)

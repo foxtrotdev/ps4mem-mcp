@@ -99,21 +99,21 @@ class FilterOutcome:
 
 def parse_address(value: Any, field: str = "address") -> int:
     if isinstance(value, bool):
-        raise ValueError(f"{field} musi być adresem (int albo '0x...')")
+        raise ValueError(f"{field} must be an address (int or '0x...')")
     if isinstance(value, int):
         parsed = value
     elif isinstance(value, str):
         text = value.strip()
         if not text:
-            raise ValueError(f"{field} nie może być pusty")
+            raise ValueError(f"{field} cannot be empty")
         try:
             parsed = int(text, 16) if text.lower().startswith("0x") else int(text, 10)
         except ValueError as error:
-            raise ValueError(f"{field} to niepoprawny adres: {value!r}") from error
+            raise ValueError(f"{field} is not a valid address: {value!r}") from error
     else:
-        raise ValueError(f"{field} musi być adresem (int albo '0x...')")
+        raise ValueError(f"{field} must be an address (int or '0x...')")
     if parsed < 0 or parsed >= (1 << 64):
-        raise ValueError(f"{field} poza zakresem 64-bit")
+        raise ValueError(f"{field} is outside the 64-bit range")
     return parsed
 
 
@@ -124,36 +124,36 @@ def _normalize_float_bound(value_type: str, value: int | float | None) -> int | 
     try:
         return struct.unpack("<" + fmt, struct.pack("<" + fmt, float(value)))[0]
     except (OverflowError, struct.error) as error:
-        raise ValueError(f"wartość poza zakresem typu {value_type}") from error
+        raise ValueError(f"value is outside the range of {value_type}") from error
 
 
 def parse_typed_value(value_type: str, value: Any, field: str = "value") -> int | float:
     if value_type not in VALUE_TYPES:
-        raise ValueError(f"nieznany value_type: {value_type}")
+        raise ValueError(f"unknown value_type: {value_type}")
     if value_type in FLOAT_TYPES:
         if isinstance(value, bool) or not isinstance(value, (int, float)):
-            raise ValueError(f"{field} musi być liczbą zmiennoprzecinkową")
+            raise ValueError(f"{field} must be a floating-point number")
         parsed_float = float(value)
         if not math.isfinite(parsed_float):
-            raise ValueError(f"{field} musi być skończoną liczbą")
+            raise ValueError(f"{field} must be a finite number")
         return _normalize_float_bound(value_type, parsed_float)  # type: ignore[return-value]
     if isinstance(value, bool):
-        raise ValueError(f"{field} musi być liczbą całkowitą")
+        raise ValueError(f"{field} must be an integer")
     if isinstance(value, int):
         parsed_int = value
     elif isinstance(value, str):
         text = value.strip()
         if not text:
-            raise ValueError(f"{field} nie może być pusty")
+            raise ValueError(f"{field} cannot be empty")
         try:
             parsed_int = int(text, 16) if text.lower().startswith("0x") else int(text, 10)
         except ValueError as error:
-            raise ValueError(f"{field} to niepoprawna liczba całkowita: {value!r}") from error
+            raise ValueError(f"{field} is not a valid integer: {value!r}") from error
     else:
-        raise ValueError(f"{field} musi być liczbą całkowitą albo stringiem")
+        raise ValueError(f"{field} must be an integer or string")
     low, high = INT_RANGES[value_type]
     if parsed_int < low or parsed_int > high:
-        raise ValueError(f"{field} poza zakresem typu {value_type}")
+        raise ValueError(f"{field} is outside the range of {value_type}")
     return parsed_int
 
 
@@ -171,9 +171,9 @@ def resolve_maps(
     range_end: int | None = None,
 ) -> list[MemoryMap]:
     if scope not in SCOPES:
-        raise ValueError("scope musi być: writable, readable albo all")
+        raise ValueError("scope must be: writable, readable, or all")
     if range_start is not None and range_end is not None and range_start >= range_end:
-        raise ValueError("range_start musi być mniejsze od range_end")
+        raise ValueError("range_start must be less than range_end")
     needle = module.lower() if module else None
     selected: list[MemoryMap] = []
     for entry in maps:
@@ -231,7 +231,7 @@ def _matches(
         return previous is not None and (current - previous) == value
     if compare == "decreased_by":
         return previous is not None and (previous - current) == value
-    raise ValueError(f"nieznany compare: {compare}")
+    raise ValueError(f"unknown compare: {compare}")
 
 
 def _finite(value: int | float) -> bool:
@@ -253,17 +253,17 @@ def scan_first(
     title_id: str = "",
 ) -> ScanOutcome:
     if value_type not in VALUE_TYPES:
-        raise ValueError(f"nieznany value_type: {value_type}")
+        raise ValueError(f"unknown value_type: {value_type}")
     if compare not in FIRST_COMPARES:
-        raise ValueError(f"compare dla pierwszego skanu musi być: {', '.join(FIRST_COMPARES)}")
+        raise ValueError(f"first-scan compare must be: {', '.join(FIRST_COMPARES)}")
     if compare == "between" and (value is None or extra is None):
-        raise ValueError("between wymaga value i extra")
+        raise ValueError("between requires value and extra")
     if compare != "between" and value is None:
-        raise ValueError(f"{compare} wymaga value")
+        raise ValueError(f"{compare} requires value")
     if max_candidates < 1:
-        raise ValueError("max_candidates musi być >= 1")
+        raise ValueError("max_candidates must be >= 1")
     if not maps:
-        raise ScanError("brak map do skanu w wybranym zakresie")
+        raise ScanError("no maps to scan in the selected range")
     value = _normalize_float_bound(value_type, value)
     extra = _normalize_float_bound(value_type, extra)
 
@@ -322,8 +322,8 @@ def scan_first(
                     values[address] = current
                     if len(values) > max_candidates:
                         raise ScanError(
-                            f"za dużo kandydatów (> {max_candidates}); zawęź zakres/moduł "
-                            "lub wybierz bardziej selektywną wartość"
+                            f"too many candidates (> {max_candidates}); narrow the range/module "
+                            "or choose a more selective value"
                         )
             if aligned:
                 current_addr += read_len
@@ -332,7 +332,7 @@ def scan_first(
                 current_addr += advance if advance > 0 else read_len
 
     if bytes_scanned == 0:
-        raise ScanError("nie udało się odczytać żadnego bloku pamięci")
+        raise ScanError("failed to read any memory block")
     state = ScanState(
         scan_id=uuid.uuid4().hex[:8],
         pid=pid,
@@ -358,11 +358,11 @@ def _check_process_identity(client: Ps4DebugClient, state: ScanState) -> None:
     except Ps4DebugUnavailable:
         raise
     except Ps4DebugError as error:
-        raise ProcessChangedError(f"proces PID {state.pid} nie istnieje lub nie odpowiada: {error}") from error
+        raise ProcessChangedError(f"process PID {state.pid} does not exist or is not responding: {error}") from error
     if info.name != state.process_name or (state.title_id and info.title_id != state.title_id):
         raise ProcessChangedError(
-            f"proces PID {state.pid} zmienił tożsamość: było {state.process_name!r}/{state.title_id!r}, "
-            f"jest {info.name!r}/{info.title_id!r}; uruchom nowy scan_start"
+            f"process PID {state.pid} changed identity: was {state.process_name!r}/{state.title_id!r}, "
+            f"is now {info.name!r}/{info.title_id!r}; run a new scan_start"
         )
 
 
@@ -374,12 +374,12 @@ def scan_filter(
     extra: int | float | None,
 ) -> FilterOutcome:
     if compare not in FILTER_COMPARES:
-        raise ValueError(f"compare musi być: {', '.join(FILTER_COMPARES)}")
+        raise ValueError(f"compare must be: {', '.join(FILTER_COMPARES)}")
     needs_value = compare in ("exact", "bigger_than", "smaller_than", "between", "increased_by", "decreased_by")
     if needs_value and value is None:
-        raise ValueError(f"{compare} wymaga value")
+        raise ValueError(f"{compare} requires value")
     if compare == "between" and extra is None:
-        raise ValueError("between wymaga value i extra")
+        raise ValueError("between requires value and extra")
     value = _normalize_float_bound(state.value_type, value)
     extra = _normalize_float_bound(state.value_type, extra)
 

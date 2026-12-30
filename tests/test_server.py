@@ -128,7 +128,7 @@ class McpServerTests(unittest.TestCase):
         self.assertIn("hint", data)
         other = mcp.call("processes")
         self.assertTrue(other.get("isError"))
-        self.assertIn("Błąd ps4mem", other["content"][0]["text"])
+        self.assertIn("ps4mem error", other["content"][0]["text"])
 
     def test_status_with_only_homebrew_has_no_active_app(self):
         with FakePs4Debug(
@@ -263,14 +263,14 @@ class McpServerTests(unittest.TestCase):
             self.assertEqual(check["value"], 120.0)
             again = mcp.call("undo_last", {})
             self.assertTrue(again.get("isError"))
-            self.assertIn("brak zapisów", again["content"][0]["text"])
+            self.assertIn("no writes to undo", again["content"][0]["text"])
 
     def test_diagnostics_reports_counters_limits_and_errors(self):
         with make_fake() as fake:
             mcp = McpClient(fake.port)
             self.addCleanup(mcp.close)
             payload(mcp.call("status"))
-            bad = mcp.call("read_memory", {"address": "zly", "length": 4})
+            bad = mcp.call("read_memory", {"address": "bad", "length": 4})
             self.assertTrue(bad.get("isError"))
             diag = payload(mcp.call("diagnostics", {}))
             self.assertEqual(diag["limits"]["freeze_max_active"], 4)
@@ -399,7 +399,7 @@ class McpServerTests(unittest.TestCase):
                     "address": "0x1120", "type": "float", "value": 9.0, "interval_ms": 200,
                 })
                 self.assertTrue(fifth.get("isError"))
-                self.assertIn("limit aktywnych freeze to 4", fifth["content"][0]["text"])
+                self.assertIn("active freeze limit is 4", fifth["content"][0]["text"])
                 time.sleep(0.25)
                 listing = payload(mcp.call("freeze_list"))
                 self.assertTrue(any(item["writes"] >= 2 for item in listing["items"]))
@@ -504,7 +504,7 @@ class McpServerTests(unittest.TestCase):
             fake.infos[42] = ProcessInfo(42, "eboot.bin", title_id="CUSA99999")
             result = mcp.call("scan_filter", {"scan_id": scan_id, "compare": "decreased"})
             self.assertTrue(result.get("isError"))
-            self.assertIn("zmienił tożsamość", result["content"][0]["text"])
+            self.assertIn("changed identity", result["content"][0]["text"])
             stale = mcp.call("scan_results", {"scan_id": scan_id})
             self.assertTrue(stale.get("isError"))
             self.assertIn("MCP error -32602", stale["content"][0]["text"])

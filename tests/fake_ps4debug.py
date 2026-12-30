@@ -202,4 +202,4 @@ class FakePs4Debug:
 
     def write(self, address: int, payload: bytes) -> None:
         if not self.write_bytes(0, address, payload):
-            raise ValueError(f"adres {address:#x} poza regionami")
+            raise ValueError(f"address {address:#x} outside regions")
