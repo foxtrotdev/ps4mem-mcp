@@ -83,7 +83,7 @@ def make_fake(memory_size=0x2000, *, maps=None, regions=None):
 
 
 class McpServerTests(unittest.TestCase):
-    def test_initialize_and_tools_list_has_12_tools(self):
+    def test_initialize_and_tools_list_has_15_tools(self):
         with FakePs4Debug() as fake:
             mcp = McpClient(fake.port)
             self.addCleanup(mcp.close)
@@ -92,11 +92,12 @@ class McpServerTests(unittest.TestCase):
             tools = mcp.request("tools/list")["result"]["tools"]
             names = {tool["name"] for tool in tools}
             self.assertEqual(names, {
-                "status", "processes", "maps", "read_memory", "write_memory",
+                "status", "processes", "maps", "read_memory", "read_many", "write_memory",
+                "undo_last", "diagnostics",
                 "freeze_start", "freeze_stop", "freeze_list",
                 "scan_start", "scan_filter", "scan_results", "scan_close",
             })
-            self.assertEqual(len(tools), 12)
+            self.assertEqual(len(tools), 15)
 
     def test_status_ok_and_unreachable_returns_ok_false(self):
         with make_fake() as fake:
@@ -211,6 +212,13 @@ class McpServerTests(unittest.TestCase):
             self.assertIn("expected_before", mismatch["content"][0]["text"])
             unchanged = payload(mcp.call("read_memory", {"address": "0x1100", "length": 4, "type": "float"}))
             self.assertEqual(unchanged["value"], 42.0)
+            # float32 0.95000004768 vs expected_before 0.95 (one ulp difference) should pass
+            fake.write(0x1200, struct.pack("<f", 0.95000005))
+            tolerant = payload(mcp.call("write_memory", {
+                "address": "0x1200", "type": "float", "value": 2, "expected_before": 0.95,
+            }))
+            self.assertEqual(tolerant["after"], 2.0)
+            self.assertTrue(tolerant["verified"])
             for arguments in (
                 {"address": "0x1100", "type": "hex", "value": "abc"},
                 {"address": "0x1100", "type": "hex", "value": "zz"},
@@ -221,6 +229,101 @@ class McpServerTests(unittest.TestCase):
                     bad = mcp.call("write_memory", arguments)
                     self.assertTrue(bad.get("isError"), bad)
                     self.assertIn("MCP error -32602", bad["content"][0]["text"])
+
+    def test_read_many_multiple_items_single_connection(self):
+        with make_fake() as fake:
+            fake.write(0x1100, struct.pack("<f", 120.0))
+            mcp = McpClient(fake.port)
+            self.addCleanup(mcp.close)
+            result = payload(mcp.call("read_many", {"items": [
+                {"address": "0x1100", "length": 4, "type": "float"},
+                {"address": "0x1100", "length": 8},
+            ]}))
+            self.assertEqual(result["total_bytes"], 12)
+            self.assertEqual(result["items"][0]["value"], 120.0)
+            self.assertEqual(result["items"][1]["length"], 8)
+            self.assertEqual(fake.connection_count, 1)
+            too_many = mcp.call("read_many", {"items": [
+                {"address": "0x1100"} for _ in range(65)
+            ]})
+            self.assertTrue(too_many.get("isError"))
+            self.assertIn("MCP error -32602", too_many["content"][0]["text"])
+
+    def test_write_undo_last_restores_previous_value(self):
+        with make_fake() as fake:
+            fake.write(0x1100, struct.pack("<f", 120.0))
+            mcp = McpClient(fake.port)
+            self.addCleanup(mcp.close)
+            payload(mcp.call("write_memory", {"address": "0x1100", "type": "float", "value": 100}))
+            undone = payload(mcp.call("undo_last", {}))
+            self.assertTrue(undone["ok"])
+            self.assertEqual(undone["restored"], 120.0)
+            self.assertEqual(undone["remaining"], 0)
+            check = payload(mcp.call("read_memory", {"address": "0x1100", "length": 4, "type": "float"}))
+            self.assertEqual(check["value"], 120.0)
+            again = mcp.call("undo_last", {})
+            self.assertTrue(again.get("isError"))
+            self.assertIn("brak zapisów", again["content"][0]["text"])
+
+    def test_diagnostics_reports_counters_limits_and_errors(self):
+        with make_fake() as fake:
+            mcp = McpClient(fake.port)
+            self.addCleanup(mcp.close)
+            payload(mcp.call("status"))
+            bad = mcp.call("read_memory", {"address": "zly", "length": 4})
+            self.assertTrue(bad.get("isError"))
+            diag = payload(mcp.call("diagnostics", {}))
+            self.assertEqual(diag["limits"]["freeze_max_active"], 4)
+            self.assertEqual(diag["limits"]["write_max_bytes"], 4096)
+            self.assertEqual(diag["limits"]["rate_limit_calls"], 120)
+            self.assertGreaterEqual(diag["metrics"]["tool_calls"], 3)
+            self.assertGreaterEqual(diag["metrics"]["tool_errors"], 1)
+            self.assertEqual(diag["freezes"]["active"], 0)
+            self.assertTrue(any(err["tool"] == "read_memory" for err in diag["recent_errors"]))
+
+    def test_rate_limit_blocks_tool_storm(self):
+        with make_fake() as fake:
+            mcp = McpClient(fake.port, extra_env={"PS4MEM_RATE_LIMIT": "4", "PS4MEM_RATE_WINDOW": "60"})
+            self.addCleanup(mcp.close)
+            for _ in range(4):
+                self.assertFalse(mcp.call("status").get("isError"))
+            limited = mcp.call("status")
+            self.assertTrue(limited.get("isError"))
+            self.assertIn("rate limit", limited["content"][0]["text"])
+            diag = payload(mcp.call("diagnostics", {}))
+            self.assertGreaterEqual(diag["metrics"]["rate_limited"], 1)
+
+    def test_freeze_expected_before_mismatch_does_not_start(self):
+        with make_fake() as fake:
+            fake.write(0x1100, struct.pack("<f", 120.0))
+            mcp = McpClient(fake.port)
+            self.addCleanup(mcp.close)
+            bad = mcp.call("freeze_start", {
+                "address": "0x1100", "type": "float", "value": 5000, "expected_before": 999,
+            })
+            self.assertTrue(bad.get("isError"))
+            self.assertIn("expected_before", bad["content"][0]["text"])
+            self.assertEqual(payload(mcp.call("freeze_list", {}))["items"], [])
+            check = payload(mcp.call("read_memory", {"address": "0x1100", "length": 4, "type": "float"}))
+            self.assertEqual(check["value"], 120.0)
+
+    def test_freeze_ttl_auto_stops(self):
+        with make_fake() as fake:
+            fake.write(0x1100, struct.pack("<f", 120.0))
+            mcp = McpClient(fake.port)
+            self.addCleanup(mcp.close)
+            started = payload(mcp.call("freeze_start", {
+                "address": "0x1100", "type": "float", "value": 5000, "interval_ms": 50, "ttl_s": 1,
+            }))
+            freeze_id = started["freeze_id"]
+            self.assertEqual(started["ttl_s"], 1)
+            time.sleep(1.3)
+            listing = payload(mcp.call("freeze_list", {}))
+            item = [i for i in listing["items"] if i["freeze_id"] == freeze_id][0]
+            self.assertFalse(item["running"])
+            self.assertEqual(item["stop_reason"], "ttl")
+            stopped = payload(mcp.call("freeze_stop", {"freeze_id": freeze_id}))
+            self.assertTrue(stopped["stopped"])
 
     def test_main_tools_reuse_one_connection(self):
         with make_fake() as fake:

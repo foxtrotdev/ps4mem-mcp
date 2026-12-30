@@ -47,7 +47,7 @@ Plan: `docs/superpowers/plans/2026-12-29-ps4mem-mcp.md`
   HP = `float` pod `0x2c42c6700`: `83.1` → `69.6` (kolejne ciosy), pasek ~50%,
   więc Max Health ≈ `133.1` (100 × 1.331, 3 poziomy Health PowerUp). Adres ulotny
   (nowy run/restart może zmienić); odczyt przez `read_memory type=float`.
-- [x] Git: zainicjalizowane repo, commit `0.2.0` na `main` (2026-12-30, na polecenie „Zapisz robotę”)
+- [x] Git: uporządkowana historia `0.2.0` → `0.3.0` → `0.4.0` na `main` (2026-12-30)
 
 ## Lekcje z weryfikacji live
 
@@ -63,7 +63,7 @@ Plan: `docs/superpowers/plans/2026-12-29-ps4mem-mcp.md`
 
 ## Stan PS4
 
-- PS4 Pro, firmware 11.00, `192.168.1.50`; GoldHEN BinLoader 9090.
+- PS4 Pro, firmware 11.00, adres przez `PS4MEM_HOST` (placeholder w kodzie: `192.168.1.50`); GoldHEN BinLoader 9090.
 - `ps4debug_v1.1.19.bin` pobrany lokalnie do `~/.local/state/ps4mem/payloads/` i wczytany
   29.12.2026; port 744 odpowiadał, wersja protokołu `1.3`.
 - Wybrano lepszy payload: **`ps4debug-NG v1.3.5`** (`ps4debug-ng_v1.3.5_release_2026-12-19.bin`,
@@ -77,45 +77,56 @@ Plan: `docs/superpowers/plans/2026-12-29-ps4mem-mcp.md`
   Naprawa w `ps4mem_mcp/protocol.py` (`close()` → `cmd=0`), test
   `test_close_sends_invalid_command_to_release_server_slot`.
 
-## 1. Fakty zaobserwowane (sesja 30.12.2026)
+## Lessons learned — tylko rock solid (potwierdzone)
 
-- Port 744 `ps4debug-NG` odpowiadał do serii setek szybkich połączeń (m.in. pętla
-  572 × `read_memory` = 572 połączenia); potem zwracał EOF/pustą odpowiedź. Podobny
-  objaw wcześniej, gdy freeze otwierał nowe połączenie co tick. Po restarcie PS4 i
-  ponownym wczytaniu NG port działał.
-- Bloki statystyk zmieniały adresy/wartości między odczytami; zapisy w stary adres
-  trafiały w śmieciowe wartości. Po takich zapisach obserwowano crash i „białych” wrogów.
-- Przy `HP = 0` gra nie przyjmowała obrażeń; przy małym dodatnim HP obrażenia i
-  regeneracja działały. Unholy Vespers utrzymywał pierścień mimo zmian cooldown/duration.
-- Część mapowań pól była błędna (np. „Moc” trafiła w Prędkość ruchu, „Odnawianie” w
-  Odzyskiwanie); „Moc” ma osobne pole surowe i wyliczone.
+**Testy mock (40 OK):** trwały klient główny (`test_main_tools_reuse_one_connection`),
+circuit breaker (`test_circuit_breaker_opens_after_three_failures`), `expected_before`
+z tolerancją 1 ulp dla float (`test_write_memory_float_and_hex_verified`), freeze
+(limit 4, własne połączenie, `ttl_s`, `expected_before`, `freeze_list`/`freeze_stop`),
+`read_many` (max 64 / 65 536 B), `undo_last`, rate limit, `diagnostics`.
 
-## 2. Hipotezy (nieweryfikowane)
+**Live (30.12.2026, PID 85, `CUSA47783`):** `ps4debug-NG v1.3.5` odpowiada na 744
+(protokół 1.3); Apple `/usr/bin/python3` działa, `uv`/Homebrew timeoutuje na 744.
+Odczytane: HP `1 000 000`, Max Health `1 000 000`, Odnawianie `0.5`; freeze HP
+`57f899e1` `running:true`, `writes:121`, `errors:0`; `diagnostics`: 1 próba połączenia,
+0 błędów, 0 breaker trips, 0 rate_limited. Adresy: HP `0x2c431a700`, blok statystyk
+`0x2d23fd910`, Odnawianie `0x2d23fd890` (ulotne między runami).
 
-Brak logów klog/ps4debug i kontrolowanych testów:
+**Fakty incydentów (bez przyczyny):** EOF na 744 po setkach szybkich połączeń (po
+restarcie PS4 + NG wróciło); bloki statystyk zmieniały adresy/wartości między odczytami;
+po zapisach w stare adresy obserwowano crash i „białych” wrogów; przy `HP = 0` gra nie
+przyjmowała obrażeń.
 
-- flood połączeń jako wyłączna przyczyna zablokowania portu 744 (możliwe też wyczerpanie
-  zasobów lub błąd NG),
+## Hipotezy (nieweryfikowane — NIE zapisywać jako lekcji)
+
+- flood połączeń jako wyłączna przyczyna blokady 744 (możliwe wyczerpanie zasobów/błąd NG),
 - zapisy w zwolnione bloki jako wyłączna przyczyna crasha/białych wrogów,
 - „HP = 0 zawsze daje invulnerability” (obserwacja z tej wersji, nie potwierdzony kod).
 
-## 3. Zasady ostrożności
+## Zasady ostrożności (procedura)
 
-- Nie pętlić setek wywołań MCP (używać jednego skanu/skryptu z jednym połączeniem).
-- Walidować wartości z panelem przed zapisem i przerywać przy śmieciach.
+- Nie pętlić setek wywołań MCP; używać `read_many`/skanu na jednym połączeniu.
+- `expected_before` + porównanie z panelem przed zapisem; przy śmieciach przerwać.
 - Nie freeze'ować statystyk; sprawdzać nowe adresy po restarcie.
-- Trzymać się granic gry: Moc ≤ ~10, Odnawianie ≥ ~0.1, bez skrajnego Obszaru/Klątwy.
+- Granice gry: Moc ≤ ~10, Odnawianie ≥ ~0.1, bez skrajnego Obszaru/Klątwy.
 - Freeze tylko potwierdzonych, stabilnych obiektów (max 4, zawsze z `freeze_stop`).
 
 ## Wersja
 
-- `0.3.0` (2026-12-30, na polecenie „Najważniejsze by to działało stabilnie”):
-  jeden trwały klient główny + circuit breaker (3 błędy / 60 s) + `expected_before`
-  i walidacja mapy `writable` dla zapisu/freeze. Nowe testy:
-  `test_main_tools_reuse_one_connection`, `test_circuit_breaker_opens_after_three_failures`,
-  rozszerzony `test_write_memory_float_and_hex_verified`.
-- Testy końcowe: `python3 -m unittest discover -s tests -v` → 34 testy OK.
-- 0.3.0 zapisane na `main` (checkpoint przed 0.4.0).
-- Narzędzia (12): `status`, `processes`, `maps`, `read_memory`, `write_memory`,
-  `freeze_start`, `freeze_stop`, `freeze_list`, `scan_start`, `scan_filter`,
-  `scan_results`, `scan_close`.
+- `0.3.0` (2026-12-30): jeden trwały klient główny + circuit breaker (3 błędy /
+  60 s) + `expected_before` i walidacja mapy `writable` dla zapisu/freeze.
+- `0.4.0` (2026-12-30):
+  - `diagnostics` (liczniki, limity, breaker, aktywne freeze, ostatnie błędy),
+  - rate limit narzędzi (120 / 10 s, env `PS4MEM_RATE_LIMIT`, `PS4MEM_RATE_WINDOW`),
+  - `read_many` (max 64 pozycji, łącznie max 65536 B, jedno połączenie),
+  - `undo_last` (historia max 50 zapisów, weryfikacja procesu/mapy/brak freeze/obecne bajty),
+  - `ttl_s` w `freeze_start` + `stop_reason`/`remaining_s` w `freeze_list`.
+  Nowe testy: `test_read_many_multiple_items_single_connection`,
+  `test_write_undo_last_restores_previous_value`,
+  `test_diagnostics_reports_counters_limits_and_errors`,
+  `test_rate_limit_blocks_tool_storm`,
+  `test_freeze_expected_before_mismatch_does_not_start`,
+  `test_freeze_ttl_auto_stops`; razem **40 testów OK**.
+- Narzędzia (15): `status`, `processes`, `maps`, `read_memory`, `read_many`,
+  `write_memory`, `undo_last`, `diagnostics`, `freeze_start`, `freeze_stop`,
+  `freeze_list`, `scan_start`, `scan_filter`, `scan_results`, `scan_close`.

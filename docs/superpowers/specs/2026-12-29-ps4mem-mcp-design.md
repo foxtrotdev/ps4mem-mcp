@@ -8,7 +8,7 @@ znaleźć bieżące HP gracza w Vampire Survivors: pierwszy skan po znanej warto
 (np. `120`), po obrażeniach filtr `decreased`, podgląd adresów i odczyt pamięci.
 
 Docelowa konsola: PS4 Pro, firmware 11.00, GoldHEN z BinLoader 9090, IP
-`192.168.1.50` (konfigurowalne). Serwer działa na Macu użytkownika.
+`192.168.1.50` (placeholder, konfigurowalne przez `PS4MEM_HOST`). Serwer działa na Macu użytkownika.
 
 ## Zakres i granice
 
@@ -75,7 +75,7 @@ ps4mem-mcp/
 
 ### Protokół ps4debug (tylko potrzebne komendy)
 
-TCP `PS4MEM_HOST:PS4MEM_PORT` (domyślnie `192.168.1.50:744`). `PS4MEM_TIMEOUT`
+TCP `PS4MEM_HOST:PS4MEM_PORT` (domyślny placeholder `192.168.1.50:744`; ustaw `PS4MEM_HOST`). `PS4MEM_TIMEOUT`
 (domyślnie 10 s) ogranicza **pojedyncze żądanie ps4debug** (connect/send/recv), nie
 całe wywołanie narzędzia: `scan_start`/`scan_filter` mogą blokować przez wiele
 minut (pełny skan pamięci przez 64 KiB bloki) i zwracają `elapsed_s`; nie ma
@@ -213,7 +213,7 @@ używaj tylko odczytu, nie testuj portu 9090.
 
 ### Konfiguracja i rejestracja
 
-- `PS4MEM_HOST` (domyślnie `192.168.1.50`), `PS4MEM_PORT` (744),
+- `PS4MEM_HOST` (domyślny placeholder `192.168.1.50`; ustaw adres PS4), `PS4MEM_PORT` (744),
   `PS4MEM_TIMEOUT` (10), `PS4MEM_MAX_CANDIDATES` (250000),
   `PS4MEM_TITLE_ID` (opcjonalnie).
 - Rejestracja: `opencode mcp add ps4mem --global -- ~/.local/bin/uv run

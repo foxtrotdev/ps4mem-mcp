@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ps4mem-mcp"
-version = "0.3.0"
+version = "0.4.0"
 description = "MCP server for reading, scanning, writing and freezing PS4 process memory through ps4debug"
 readme = "README.md"
 requires-python = ">=3.9"

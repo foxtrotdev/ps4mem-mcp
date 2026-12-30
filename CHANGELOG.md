@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.4.0 — 2026-12-30
+
+- **`diagnostics`** — monitoring bez łączenia z PS4: liczniki `tool_calls`/`tool_errors`/
+  `connection_attempts`/`connection_failures`/`breaker_trips`/`writes`/`undo_restores`/
+  `rate_limited`, stan połączenia głównego, circuit breaker, limity narzędzi, aktywne
+  freeze, liczba wpisów undo, ostatnie 20 błędów.
+- **Rate limit** narzędzi: domyślnie max 120 wywołań na 10 s (`PS4MEM_RATE_LIMIT`,
+  `PS4MEM_RATE_WINDOW`); po przekroczeniu zwraca błąd bez otwierania połączenia; `diagnostics`
+  jest wyłączony z limitu. Test `test_rate_limit_blocks_tool_storm`.
+- **`read_many`** — odczyt do 64 adresów (łącznie max 65 536 B) na jednym połączeniu,
+  zamiennik pętli `read_memory`. Test `test_read_many_multiple_items_single_connection`.
+- **`undo_last`** — przywraca poprzednie bajty ostatniego zapisu z historii (max 50),
+  tylko po sprawdzeniu procesu, mapy `writable`, braku aktywnego freeze na adresie i
+  równości obecnych bajtów z zapisanymi. Test `test_write_undo_last_restores_previous_value`.
+- **`freeze_start` `ttl_s`** — opcjonalny auto-stop po sekundach; `freeze_list` pokazuje
+  `ttl_s`, `remaining_s`, `stop_reason` (`stopped`/`ttl`/`process_changed`/`errors`).
+  Test `test_freeze_ttl_auto_stops`; bezpośredni test `expected_before` dla freeze:
+  `test_freeze_expected_before_mismatch_does_not_start`.
+- `expected_before`: tolerancja 1 ulp dla `float`/`double` (np. `0.95` vs
+  `0.950000047`) — test w `test_write_memory_float_and_hex_verified`.
+- Razem **40 testów** `unittest`.
+
 ## 0.3.0 — 2026-12-30
 
 - **Jeden trwały klient ps4debug** dla narzędzi głównych (`_session`, blokada + reconnect);

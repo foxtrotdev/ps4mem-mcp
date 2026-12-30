@@ -12,6 +12,7 @@ import struct
 import sys
 import threading
 import time
+from collections import deque
 from typing import Any
 
 from . import __version__
@@ -48,6 +49,8 @@ _NUMBER_OR_STRING = {
 _TOKEN_OR_STRING = {
     "oneOf": [{"type": "integer", "minimum": 0}, {"type": "string", "minLength": 1}],
 }
+_READ_MANY_MAX_ITEMS = 64
+_READ_MANY_MAX_TOTAL_BYTES = 65536
 
 TOOLS = [
     {
@@ -94,6 +97,33 @@ TOOLS = [
         },
     },
     {
+        "name": "read_many",
+        "description": "Odczyt wielu adresów na jednym połączeniu (max 64 pozycji, łącznie max 65536 B). Zamiennik pętli read_memory; każdy element ma address, opcjonalnie length i type.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "process": _PROCESS_SCHEMA,
+                "items": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": _READ_MANY_MAX_ITEMS,
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "address": _TOKEN_OR_STRING,
+                            "length": {"type": "integer", "minimum": 1, "maximum": 65536, "default": 16},
+                            "type": {"type": "string", "enum": ["hex", *VALUE_TYPES.keys()], "default": "hex"},
+                        },
+                        "required": ["address"],
+                        "additionalProperties": False,
+                    },
+                },
+            },
+            "required": ["items"],
+            "additionalProperties": False,
+        },
+    },
+    {
         "name": "write_memory",
         "description": "Zapis wartości do pamięci procesu (max 4096 B): type=float/double/u8..i64 z value liczbowym/stringiem albo type=hex z value hex. Odczytuje przed/po i weryfikuje zapis. Używaj świadomie, tylko lokalny single-player.",
         "inputSchema": {
@@ -114,7 +144,7 @@ TOOLS = [
     },
     {
         "name": "freeze_start",
-        "description": "Rozpoczyna zamrożenie wartości: najpierw weryfikuje zapis, potem wątek w tle nadpisuje adres co interval_ms (50..5000, domyślnie 200). Działa tylko w procesie MCP; zwraca freeze_id do freeze_stop. Opcjonalny expected_before działa jak bezpiecznik.",
+        "description": "Rozpoczyna zamrożenie wartości: najpierw weryfikuje zapis, potem wątek w tle nadpisuje adres co interval_ms (50..5000, domyślnie 200). Opcjonalny expected_before i ttl_s (auto-stop po sekundach). Działa tylko w procesie MCP; zwraca freeze_id do freeze_stop.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -127,6 +157,12 @@ TOOLS = [
                     "description": "Bezpiecznik: freeze tylko jeśli obecna wartość (w tym samym formacie co value) się zgadza",
                 },
                 "interval_ms": {"type": "integer", "minimum": 50, "maximum": 5000, "default": 200},
+                "ttl_s": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 86400,
+                    "description": "Opcjonalny auto-stop po tylu sekundach",
+                },
             },
             "required": ["address", "type", "value"],
             "additionalProperties": False,
@@ -145,6 +181,16 @@ TOOLS = [
     {
         "name": "freeze_list",
         "description": "Lista freeze w procesie MCP: aktywne i zatrzymane, z zapisami, błędami, last_error i znacznikiem running.",
+        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+    },
+    {
+        "name": "undo_last",
+        "description": "Cofa ostatni zapis z historii (write_memory / pierwszy zapis freeze_start), jeśli proces się zgadza i obecne bajty są równe zapisanym. Zwraca przywróconą wartość i ile wpisów zostało.",
+        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+    },
+    {
+        "name": "diagnostics",
+        "description": "Monitoring MCP: liczniki wywołań/błędów, stan połączenia głównego, circuit breaker, limity narzędzi, aktywne freeze i ostatnie błędy. Nie łączy się z PS4.",
         "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
     },
     {
@@ -228,6 +274,77 @@ _BREAKER_OPEN_UNTIL = 0.0
 _BREAKER_THRESHOLD = 3
 _BREAKER_COOLDOWN_S = 60.0
 
+_STARTED_AT = time.time()
+_METRICS_LOCK = threading.Lock()
+_METRICS: dict[str, int] = {
+    "tool_calls": 0,
+    "tool_errors": 0,
+    "connection_attempts": 0,
+    "connection_failures": 0,
+    "breaker_trips": 0,
+    "writes": 0,
+    "undo_restores": 0,
+    "rate_limited": 0,
+}
+_TOOL_COUNTS: dict[str, int] = {}
+_RECENT_ERRORS: deque[dict[str, Any]] = deque(maxlen=20)
+_RATE_LOCK = threading.Lock()
+_CALL_TIMES: deque[float] = deque()
+_UNDO_LOCK = threading.Lock()
+_UNDO_STACK: list[dict[str, Any]] = []
+_UNDO_LIMIT = 50
+
+
+def _record_metric(name: str, amount: int = 1) -> None:
+    with _METRICS_LOCK:
+        _METRICS[name] = _METRICS.get(name, 0) + amount
+
+
+def _record_error(tool: str, message: str) -> None:
+    with _METRICS_LOCK:
+        _METRICS["tool_errors"] = _METRICS.get("tool_errors", 0) + 1
+        _RECENT_ERRORS.append({
+            "time": time.strftime("%H:%M:%S"),
+            "tool": tool,
+            "error": message[:300],
+        })
+
+
+def _rate_env() -> tuple[int, float]:
+    limit = _env_int("PS4MEM_RATE_LIMIT", 120, 1, 100000)
+    window = _env_float("PS4MEM_RATE_WINDOW", 10.0, 0.1, 3600.0)
+    return limit, window
+
+
+def _check_rate_limit() -> str | None:
+    limit, window = _rate_env()
+    now = time.time()
+    with _RATE_LOCK:
+        cutoff = now - window
+        while _CALL_TIMES and _CALL_TIMES[0] < cutoff:
+            _CALL_TIMES.popleft()
+        if len(_CALL_TIMES) >= limit:
+            return f"rate limit: max {limit} wywołań narzędzi na {window:g} s; odczekaj chwilę"
+        _CALL_TIMES.append(now)
+    return None
+
+
+def _push_undo(pid: int, process_name: str, title_id: str, address: int,
+               type_name: str, old_bytes: bytes, new_bytes: bytes) -> None:
+    with _UNDO_LOCK:
+        _UNDO_STACK.append({
+            "pid": pid,
+            "process_name": process_name,
+            "title_id": title_id,
+            "address": address,
+            "type": type_name,
+            "old_bytes": old_bytes,
+            "new_bytes": new_bytes,
+            "time": time.strftime("%H:%M:%S"),
+        })
+        while len(_UNDO_STACK) > _UNDO_LIMIT:
+            _UNDO_STACK.pop(0)
+
 
 class _FreezeState:
     def __init__(
@@ -240,6 +357,7 @@ class _FreezeState:
         type_name: str,
         payload: bytes,
         interval_ms: int,
+        ttl_s: int | None = None,
     ) -> None:
         self.freeze_id = freeze_id
         self.pid = pid
@@ -249,12 +367,15 @@ class _FreezeState:
         self.type_name = type_name
         self.payload = payload
         self.interval_ms = interval_ms
+        self.ttl_s = ttl_s
+        self.deadline = time.time() + ttl_s if ttl_s else None
         self.stop_event = threading.Event()
         self.thread: threading.Thread | None = None
         self.writes = 1
         self.errors = 0
         self.consecutive_errors = 0
         self.last_error: str | None = None
+        self.stop_reason: str | None = None
         self.ticks = 0
         self.started_at = time.time()
 
@@ -323,10 +444,12 @@ def _breaker_error() -> str | None:
 
 def _record_breaker_failure() -> None:
     global _BREAKER_FAILURES, _BREAKER_OPEN_UNTIL
+    _record_metric("connection_failures")
     with _BREAKER_LOCK:
         _BREAKER_FAILURES += 1
         if _BREAKER_FAILURES >= _BREAKER_THRESHOLD:
             _BREAKER_OPEN_UNTIL = time.time() + _BREAKER_COOLDOWN_S
+            _record_metric("breaker_trips")
 
 
 def _reset_breaker() -> None:
@@ -360,6 +483,7 @@ def _session():
             _MAIN_CLIENT_CONFIG = None
         if _MAIN_CLIENT is None:
             client = _client()
+            _record_metric("connection_attempts")
             try:
                 client.connect()
             except Ps4DebugUnavailable:
@@ -593,6 +717,7 @@ def _tool_status(args: dict[str, Any]) -> dict[str, Any]:
                 "active_app": active,
             }
     except Ps4DebugError as error:
+        _record_error("status", str(error))
         return {
             "ok": False,
             "host": host,
@@ -635,18 +760,7 @@ def _tool_maps(args: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _tool_read_memory(args: dict[str, Any]) -> dict[str, Any]:
-    _require_args(args, optional={"process", "length", "type"}, required={"address"})
-    process = _process_arg(args)
-    address = _address_arg(args, "address")
-    length = _integer(args, "length", 16, minimum=1, maximum=65536)
-    type_name = _enum(args, "type", ["hex", *VALUE_TYPES.keys()], default="hex")
-    size = 1 if type_name == "hex" else VALUE_TYPES[type_name][1]
-    if length < size:
-        raise ToolInputError(f"length musi być >= {size} dla typu {type_name}")
-    with _session() as client:
-        info = _resolve_process(client, process)
-        data = client.read(info.pid, address, length)
+def _read_result(type_name: str, address: int, length: int, data: bytes) -> dict[str, Any]:
     result: dict[str, Any] = {
         "address": f"{address:#x}",
         "length": length,
@@ -663,6 +777,75 @@ def _tool_read_memory(args: dict[str, Any]) -> dict[str, Any]:
         result["type"] = type_name
         result["value"] = value
     return result
+
+
+def _tool_read_memory(args: dict[str, Any]) -> dict[str, Any]:
+    _require_args(args, optional={"process", "length", "type"}, required={"address"})
+    process = _process_arg(args)
+    address = _address_arg(args, "address")
+    length = _integer(args, "length", 16, minimum=1, maximum=65536)
+    type_name = _enum(args, "type", ["hex", *VALUE_TYPES.keys()], default="hex")
+    size = 1 if type_name == "hex" else VALUE_TYPES[type_name][1]
+    if length < size:
+        raise ToolInputError(f"length musi być >= {size} dla typu {type_name}")
+    with _session() as client:
+        info = _resolve_process(client, process)
+        data = client.read(info.pid, address, length)
+    return _read_result(type_name, address, length, data)
+
+
+def _tool_read_many(args: dict[str, Any]) -> dict[str, Any]:
+    _require_args(args, optional={"process"}, required={"items"})
+    process = _process_arg(args)
+    items = args["items"]
+    if not isinstance(items, list) or not items:
+        raise ToolInputError("items musi być niepustą listą")
+    if len(items) > _READ_MANY_MAX_ITEMS:
+        raise ToolInputError(f"items może mieć max {_READ_MANY_MAX_ITEMS} pozycji")
+    parsed = []
+    total = 0
+    for index, item in enumerate(items):
+        if not isinstance(item, dict):
+            raise ToolInputError(f"items[{index}] musi być obiektem")
+        unknown = set(item) - {"address", "length", "type"}
+        if unknown:
+            raise ToolInputError(f"nieoczekiwane pole w items[{index}]: {sorted(unknown)[0]}")
+        if "address" not in item:
+            raise ToolInputError(f"brak wymaganego pola: items[{index}].address")
+        try:
+            address = parse_address(item["address"], f"items[{index}].address")
+        except ValueError as error:
+            raise ToolInputError(str(error)) from error
+        length = item.get("length", 16)
+        if type(length) is not int or length < 1 or length > 65536:
+            raise ToolInputError(f"items[{index}].length poza zakresem 1..65536")
+        type_name = item.get("type", "hex")
+        if not isinstance(type_name, str) or type_name not in ("hex", *VALUE_TYPES.keys()):
+            raise ToolInputError(f"items[{index}].type niepoprawny")
+        size = 1 if type_name == "hex" else VALUE_TYPES[type_name][1]
+        if length < size:
+            raise ToolInputError(f"items[{index}].length musi być >= {size} dla typu {type_name}")
+        total += length
+        if total > _READ_MANY_MAX_TOTAL_BYTES:
+            raise ToolInputError(f"łączny rozmiar odczytu > {_READ_MANY_MAX_TOTAL_BYTES} B")
+        parsed.append((address, length, type_name))
+    results = []
+    with _session() as client:
+        info = _resolve_process(client, process)
+        for address, length, type_name in parsed:
+            try:
+                data = client.read(info.pid, address, length)
+            except Ps4DebugUnavailable:
+                raise
+            except Ps4DebugError as error:
+                results.append({"address": f"{address:#x}", "error": str(error)})
+                continue
+            results.append(_read_result(type_name, address, length, data))
+    return {
+        "process": {"pid": info.pid, "name": info.name, "title_id": info.title_id},
+        "total_bytes": total,
+        "items": results,
+    }
 
 
 def _parse_write_payload(type_name: str, raw_value: Any) -> bytes:
@@ -700,6 +883,19 @@ def _decode_bytes(type_name: str, raw: bytes | None) -> Any:
     return format_value(type_name, value)
 
 
+def _expected_matches(type_name: str, before_bytes: bytes | None, expected: bytes) -> bool:
+    if before_bytes is None:
+        return False
+    if type_name in ("float", "double"):
+        if len(before_bytes) != len(expected):
+            return False
+        fmt = "<" + VALUE_TYPES[type_name][0]
+        actual_value = struct.unpack(fmt, before_bytes)[0]
+        expected_value = struct.unpack(fmt, expected)[0]
+        return math.isclose(actual_value, expected_value, rel_tol=1e-5, abs_tol=1e-6)
+    return before_bytes == expected
+
+
 def _tool_write_memory(args: dict[str, Any]) -> dict[str, Any]:
     _require_args(args, optional={"process", "expected_before"}, required={"address", "type", "value"})
     process = _process_arg(args)
@@ -719,7 +915,7 @@ def _tool_write_memory(args: dict[str, Any]) -> dict[str, Any]:
             raise
         except Ps4DebugError:
             before_bytes = None
-        if expected is not None and before_bytes != expected:
+        if expected is not None and not _expected_matches(type_name, before_bytes, expected):
             raise ToolInputError(
                 f"expected_before nie zgadza się: obecna wartość to {_decode_bytes(type_name, before_bytes)}"
             )
@@ -731,6 +927,11 @@ def _tool_write_memory(args: dict[str, Any]) -> dict[str, Any]:
             raise
         except Ps4DebugError:
             after_bytes = None
+    verified = after_bytes == payload
+    if verified:
+        _record_metric("writes")
+        if before_bytes is not None:
+            _push_undo(info.pid, info.name, info.title_id, address, type_name, before_bytes, payload)
     return {
         "process": {"pid": info.pid, "name": info.name, "title_id": info.title_id},
         "address": f"{address:#x}",
@@ -739,7 +940,7 @@ def _tool_write_memory(args: dict[str, Any]) -> dict[str, Any]:
         "written_hex": payload.hex(),
         "before": _decode_bytes(type_name, before_bytes),
         "after": _decode_bytes(type_name, after_bytes),
-        "verified": after_bytes == payload,
+        "verified": verified,
     }
 
 
@@ -753,7 +954,19 @@ def _freeze_worker(state: _FreezeState) -> None:
     client: Ps4DebugClient | None = None
     try:
         while not state.stop_event.is_set():
-            if state.stop_event.wait(interval_s):
+            if state.deadline is not None and time.time() >= state.deadline:
+                with _FREEZE_LOCK:
+                    if state.stop_reason is None:
+                        state.stop_reason = "ttl"
+                state.stop_event.set()
+                break
+            wait_s = interval_s
+            if state.deadline is not None:
+                wait_s = min(wait_s, max(0.01, state.deadline - time.time()))
+            if state.stop_event.wait(wait_s):
+                with _FREEZE_LOCK:
+                    if state.stop_reason is None:
+                        state.stop_reason = "stopped"
                 break
             try:
                 if client is None:
@@ -774,6 +987,7 @@ def _freeze_worker(state: _FreezeState) -> None:
                 with _FREEZE_LOCK:
                     state.errors += 1
                     state.last_error = str(error)
+                    state.stop_reason = "process_changed"
                 state.stop_event.set()
                 break
             except (Ps4DebugError, OSError, ValueError) as error:
@@ -782,6 +996,8 @@ def _freeze_worker(state: _FreezeState) -> None:
                     state.consecutive_errors += 1
                     state.last_error = str(error)
                     too_many = state.consecutive_errors >= 5
+                    if too_many:
+                        state.stop_reason = "errors"
                 if client is not None:
                     try:
                         client.close()
@@ -804,7 +1020,7 @@ def _freeze_worker(state: _FreezeState) -> None:
 def _tool_freeze_start(args: dict[str, Any]) -> dict[str, Any]:
     _require_args(
         args,
-        optional={"process", "expected_before", "interval_ms"},
+        optional={"process", "expected_before", "interval_ms", "ttl_s"},
         required={"address", "type", "value"},
     )
     process = _process_arg(args)
@@ -815,6 +1031,9 @@ def _tool_freeze_start(args: dict[str, Any]) -> dict[str, Any]:
     if "expected_before" in args:
         expected = _parse_write_payload(type_name, args["expected_before"])
     interval_ms = _integer(args, "interval_ms", 200, minimum=50, maximum=5000)
+    ttl_s = _integer(args, "ttl_s", 0, minimum=0, maximum=86400) if "ttl_s" in args else None
+    if ttl_s == 0:
+        ttl_s = None
     with _FREEZE_LOCK:
         active = sum(
             1 for item in _FREEZES.values()
@@ -834,7 +1053,7 @@ def _tool_freeze_start(args: dict[str, Any]) -> dict[str, Any]:
             raise
         except Ps4DebugError:
             before_bytes = None
-        if expected is not None and before_bytes != expected:
+        if expected is not None and not _expected_matches(type_name, before_bytes, expected):
             raise ToolInputError(
                 f"expected_before nie zgadza się: obecna wartość to {_decode_bytes(type_name, before_bytes)}"
             )
@@ -848,6 +1067,9 @@ def _tool_freeze_start(args: dict[str, Any]) -> dict[str, Any]:
             after_bytes = None
     if after_bytes != payload:
         raise ScanError("freeze_start: zapis nie przeszedł weryfikacji odczytem")
+    _record_metric("writes")
+    if before_bytes is not None:
+        _push_undo(info.pid, info.name, info.title_id, address, type_name, before_bytes, payload)
     freeze_id = secrets.token_hex(4)
     state = _FreezeState(
         freeze_id=freeze_id,
@@ -858,6 +1080,7 @@ def _tool_freeze_start(args: dict[str, Any]) -> dict[str, Any]:
         type_name=type_name,
         payload=payload,
         interval_ms=interval_ms,
+        ttl_s=ttl_s,
     )
     thread = threading.Thread(
         target=_freeze_worker,
@@ -877,6 +1100,7 @@ def _tool_freeze_start(args: dict[str, Any]) -> dict[str, Any]:
         "type": type_name,
         "value": _decode_bytes(type_name, payload),
         "interval_ms": interval_ms,
+        "ttl_s": ttl_s,
         "before": _decode_bytes(type_name, before_bytes),
         "after": _decode_bytes(type_name, after_bytes),
         "verified": True,
@@ -896,6 +1120,7 @@ def _tool_freeze_list(args: dict[str, Any]) -> dict[str, Any]:
             )
             if running:
                 active += 1
+            now = time.time()
             items.append({
                 "freeze_id": state.freeze_id,
                 "running": running,
@@ -908,10 +1133,13 @@ def _tool_freeze_list(args: dict[str, Any]) -> dict[str, Any]:
                 "type": state.type_name,
                 "value": _decode_bytes(state.type_name, state.payload),
                 "interval_ms": state.interval_ms,
+                "ttl_s": state.ttl_s,
+                "remaining_s": round(max(0.0, state.deadline - now), 1) if state.deadline else None,
                 "writes": state.writes,
                 "errors": state.errors,
                 "last_error": state.last_error,
-                "started_s": round(time.time() - state.started_at, 1),
+                "stop_reason": state.stop_reason,
+                "started_s": round(now - state.started_at, 1),
             })
     return {"active": active, "items": items}
 
@@ -923,6 +1151,9 @@ def _tool_freeze_stop(args: dict[str, Any]) -> dict[str, Any]:
         state = _FREEZES.pop(freeze_id, None)
     if state is None:
         raise ToolInputError("nieznany freeze_id")
+    with _FREEZE_LOCK:
+        if state.stop_reason is None:
+            state.stop_reason = "stopped"
     state.stop_event.set()
     if state.thread is not None:
         state.thread.join(timeout=2.0)
@@ -931,10 +1162,113 @@ def _tool_freeze_stop(args: dict[str, Any]) -> dict[str, Any]:
             "ok": True,
             "freeze_id": freeze_id,
             "stopped": state.thread is None or not state.thread.is_alive(),
+            "stop_reason": state.stop_reason,
             "writes": state.writes,
             "errors": state.errors,
             "last_error": state.last_error,
         }
+
+
+def _tool_undo_last(args: dict[str, Any]) -> dict[str, Any]:
+    _require_args(args)
+    with _UNDO_LOCK:
+        if not _UNDO_STACK:
+            raise ToolInputError("brak zapisów do cofnięcia")
+        entry = _UNDO_STACK[-1]
+    with _FREEZE_LOCK:
+        for state in _FREEZES.values():
+            running = state.thread is not None and state.thread.is_alive() and not state.stop_event.is_set()
+            if running and state.pid == entry["pid"] and state.address == entry["address"]:
+                raise ToolInputError("na tym adresie działa freeze; najpierw freeze_stop")
+    with _session() as client:
+        try:
+            info = client.process_info(entry["pid"])
+        except Ps4DebugUnavailable:
+            raise
+        except Ps4DebugError as error:
+            raise ToolInputError(f"proces PID {entry['pid']} nie istnieje: {error}") from error
+        if info.name != entry["process_name"] or (entry["title_id"] and info.title_id != entry["title_id"]):
+            raise ToolInputError("proces zmienił tożsamość; nie cofam zapisu")
+        _ensure_writable(client, info.pid, entry["address"], len(entry["new_bytes"]))
+        current = client.read(info.pid, entry["address"], len(entry["new_bytes"]))
+        if current != entry["new_bytes"]:
+            raise ToolInputError(
+                f"obecna wartość różni się od zapisanej ({_decode_bytes(entry['type'], current)}); nie cofam"
+            )
+        client.write(info.pid, entry["address"], entry["old_bytes"])
+        after = client.read(info.pid, entry["address"], len(entry["old_bytes"]))
+    if after != entry["old_bytes"]:
+        raise ScanError("undo_last: weryfikacja odczytem po cofnięciu nie przeszła")
+    with _UNDO_LOCK:
+        if _UNDO_STACK and _UNDO_STACK[-1] is entry:
+            _UNDO_STACK.pop()
+        remaining = len(_UNDO_STACK)
+    _record_metric("undo_restores")
+    return {
+        "ok": True,
+        "process": {"pid": info.pid, "name": info.name, "title_id": info.title_id},
+        "address": f"{entry['address']:#x}",
+        "type": entry["type"],
+        "restored": _decode_bytes(entry["type"], entry["old_bytes"]),
+        "restored_hex": entry["old_bytes"].hex(),
+        "remaining": remaining,
+    }
+
+
+def _tool_diagnostics(args: dict[str, Any]) -> dict[str, Any]:
+    _require_args(args)
+    now = time.time()
+    with _METRICS_LOCK:
+        metrics = dict(_METRICS)
+        tool_counts = dict(_TOOL_COUNTS)
+        recent_errors = list(_RECENT_ERRORS)
+    with _BREAKER_LOCK:
+        failures = _BREAKER_FAILURES
+        open_until = _BREAKER_OPEN_UNTIL
+    with _FREEZE_LOCK:
+        active_freezes = sum(
+            1 for item in _FREEZES.values()
+            if item.thread is not None and item.thread.is_alive() and not item.stop_event.is_set()
+        )
+        tracked_freezes = len(_FREEZES)
+    with _UNDO_LOCK:
+        undo_entries = len(_UNDO_STACK)
+    rate_limit, rate_window = _rate_env()
+    return {
+        "server": {"name": SERVER_NAME, "version": SERVER_VERSION},
+        "uptime_s": round(now - _STARTED_AT, 1),
+        "host": default_host(),
+        "port": default_port(),
+        "main_connection": {"connected": _MAIN_CLIENT is not None},
+        "breaker": {
+            "failures": failures,
+            "threshold": _BREAKER_THRESHOLD,
+            "cooldown_s": _BREAKER_COOLDOWN_S,
+            "open_for_s": round(max(0.0, open_until - now), 1),
+        },
+        "limits": {
+            "max_candidates": max_candidates(),
+            "read_max_bytes": 65536,
+            "write_max_bytes": 4096,
+            "maps_max_limit": 500,
+            "scan_results_max_limit": 200,
+            "freeze_max_active": 4,
+            "rate_limit_calls": rate_limit,
+            "rate_window_s": rate_window,
+            "read_many_max_items": _READ_MANY_MAX_ITEMS,
+            "read_many_max_total_bytes": _READ_MANY_MAX_TOTAL_BYTES,
+            "undo_limit": _UNDO_LIMIT,
+        },
+        "metrics": metrics,
+        "tool_counts": tool_counts,
+        "freezes": {
+            "active": active_freezes,
+            "tracked": tracked_freezes,
+            "max_active": 4,
+        },
+        "undo_entries": undo_entries,
+        "recent_errors": recent_errors,
+    }
 
 
 def _tool_scan_start(args: dict[str, Any]) -> dict[str, Any]:
@@ -1076,8 +1410,14 @@ def _call_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
         return _tool_maps(args)
     if name == "read_memory":
         return _tool_read_memory(args)
+    if name == "read_many":
+        return _tool_read_many(args)
     if name == "write_memory":
         return _tool_write_memory(args)
+    if name == "undo_last":
+        return _tool_undo_last(args)
+    if name == "diagnostics":
+        return _tool_diagnostics(args)
     if name == "freeze_start":
         return _tool_freeze_start(args)
     if name == "freeze_stop":
@@ -1129,7 +1469,8 @@ def handle_request(message: dict[str, Any]) -> dict[str, Any] | None:
                     "jest włączona i payload ps4debug jest wczytany. Nie testuj portu 9090. Do znalezienia HP: "
                     "scan_start (znana wartość), po obrażeniach scan_filter compare=decreased, potem "
                     "scan_results/read_memory; zapis przez write_memory, a podtrzymywanie wartości przez "
-                    "freeze_start/freeze_stop/freeze_list (wątek w tle w procesie MCP, max 4 aktywne)."
+                    "freeze_start/freeze_stop/freeze_list (wątek w tle w procesie MCP, max 4 aktywne, "
+                    "opcjonalny ttl_s); monitoruj przez diagnostics, a wiele adresów czytaj przez read_many."
                 ),
             },
         }
@@ -1152,15 +1493,31 @@ def handle_request(message: dict[str, Any]) -> dict[str, Any] | None:
                 "id": request_id,
                 "result": _error_text("MCP error -32602: arguments musi być obiektem"),
             }
+        tool_name = params["name"]
+        _record_metric("tool_calls")
+        with _METRICS_LOCK:
+            _TOOL_COUNTS[tool_name] = _TOOL_COUNTS.get(tool_name, 0) + 1
+        if tool_name != "diagnostics":
+            limited = _check_rate_limit()
+            if limited:
+                _record_metric("rate_limited")
+                _record_error(tool_name, limited)
+                return {
+                    "jsonrpc": "2.0",
+                    "id": request_id,
+                    "result": _error_text(f"Błąd ps4mem: {limited}"),
+                }
         try:
-            payload = _call_tool(params["name"], arguments)
+            payload = _call_tool(tool_name, arguments)
         except (ToolInputError, ValueError) as error:
+            _record_error(tool_name, f"MCP error -32602: {error}")
             return {
                 "jsonrpc": "2.0",
                 "id": request_id,
                 "result": _error_text(f"MCP error -32602: {error}"),
             }
         except (Ps4DebugError, ScanError, OSError) as error:
+            _record_error(tool_name, f"Błąd ps4mem: {error}")
             return {
                 "jsonrpc": "2.0",
                 "id": request_id,
