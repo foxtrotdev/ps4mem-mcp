@@ -1,0 +1,450 @@
+"""Client-side value scanner for ps4debug memory reads (read-only)."""
+
+from __future__ import annotations
+
+import math
+import struct
+import time
+import uuid
+from dataclasses import dataclass
+from typing import Any
+
+from .protocol import (
+    MAX_READ_CHUNK,
+    MemoryMap,
+    Ps4DebugClient,
+    Ps4DebugError,
+    Ps4DebugUnavailable,
+)
+
+VALUE_TYPES: dict[str, tuple[str, int]] = {
+    "u8": ("B", 1),
+    "i8": ("b", 1),
+    "u16": ("H", 2),
+    "i16": ("h", 2),
+    "u32": ("I", 4),
+    "i32": ("i", 4),
+    "u64": ("Q", 8),
+    "i64": ("q", 8),
+    "float": ("f", 4),
+    "double": ("d", 8),
+}
+
+INT_RANGES: dict[str, tuple[int, int]] = {
+    "u8": (0, (1 << 8) - 1),
+    "i8": (-(1 << 7), (1 << 7) - 1),
+    "u16": (0, (1 << 16) - 1),
+    "i16": (-(1 << 15), (1 << 15) - 1),
+    "u32": (0, (1 << 32) - 1),
+    "i32": (-(1 << 31), (1 << 31) - 1),
+    "u64": (0, (1 << 64) - 1),
+    "i64": (-(1 << 63), (1 << 63) - 1),
+}
+
+FLOAT_TYPES = ("float", "double")
+SCOPES = ("writable", "readable", "all")
+FIRST_COMPARES = ("exact", "bigger_than", "smaller_than", "between")
+FILTER_COMPARES = (
+    "exact",
+    "bigger_than",
+    "smaller_than",
+    "between",
+    "increased",
+    "decreased",
+    "changed",
+    "unchanged",
+    "increased_by",
+    "decreased_by",
+)
+MAX_SAMPLE = 20
+
+
+class ScanError(RuntimeError):
+    """Scan-level failure (no readable memory, too many candidates, etc.)."""
+
+
+class ProcessChangedError(ScanError):
+    """The scanned process disappeared or now has a different identity."""
+
+
+@dataclass
+class ScanState:
+    scan_id: str
+    pid: int
+    process_name: str
+    title_id: str
+    value_type: str
+    values: dict[int, int | float]
+    maps: list[MemoryMap]
+
+
+@dataclass
+class ScanOutcome:
+    state: ScanState
+    candidates: int
+    bytes_scanned: int
+    skipped_bytes: int
+    maps_scanned: int
+    elapsed_s: float
+
+
+@dataclass
+class FilterOutcome:
+    values: dict[int, int | float]
+    before: int
+    after: int
+    unreadable: int
+    elapsed_s: float
+
+
+def parse_address(value: Any, field: str = "address") -> int:
+    if isinstance(value, bool):
+        raise ValueError(f"{field} musi być adresem (int albo '0x...')")
+    if isinstance(value, int):
+        parsed = value
+    elif isinstance(value, str):
+        text = value.strip()
+        if not text:
+            raise ValueError(f"{field} nie może być pusty")
+        try:
+            parsed = int(text, 16) if text.lower().startswith("0x") else int(text, 10)
+        except ValueError as error:
+            raise ValueError(f"{field} to niepoprawny adres: {value!r}") from error
+    else:
+        raise ValueError(f"{field} musi być adresem (int albo '0x...')")
+    if parsed < 0 or parsed >= (1 << 64):
+        raise ValueError(f"{field} poza zakresem 64-bit")
+    return parsed
+
+
+def _normalize_float_bound(value_type: str, value: int | float | None) -> int | float | None:
+    if value is None or value_type not in FLOAT_TYPES:
+        return value
+    fmt = VALUE_TYPES[value_type][0]
+    try:
+        return struct.unpack("<" + fmt, struct.pack("<" + fmt, float(value)))[0]
+    except (OverflowError, struct.error) as error:
+        raise ValueError(f"wartość poza zakresem typu {value_type}") from error
+
+
+def parse_typed_value(value_type: str, value: Any, field: str = "value") -> int | float:
+    if value_type not in VALUE_TYPES:
+        raise ValueError(f"nieznany value_type: {value_type}")
+    if value_type in FLOAT_TYPES:
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError(f"{field} musi być liczbą zmiennoprzecinkową")
+        parsed_float = float(value)
+        if not math.isfinite(parsed_float):
+            raise ValueError(f"{field} musi być skończoną liczbą")
+        return _normalize_float_bound(value_type, parsed_float)  # type: ignore[return-value]
+    if isinstance(value, bool):
+        raise ValueError(f"{field} musi być liczbą całkowitą")
+    if isinstance(value, int):
+        parsed_int = value
+    elif isinstance(value, str):
+        text = value.strip()
+        if not text:
+            raise ValueError(f"{field} nie może być pusty")
+        try:
+            parsed_int = int(text, 16) if text.lower().startswith("0x") else int(text, 10)
+        except ValueError as error:
+            raise ValueError(f"{field} to niepoprawna liczba całkowita: {value!r}") from error
+    else:
+        raise ValueError(f"{field} musi być liczbą całkowitą albo stringiem")
+    low, high = INT_RANGES[value_type]
+    if parsed_int < low or parsed_int > high:
+        raise ValueError(f"{field} poza zakresem typu {value_type}")
+    return parsed_int
+
+
+def format_value(value_type: str, value: int | float) -> int | float | str:
+    if value_type in ("u64", "i64"):
+        return str(int(value))
+    return value
+
+
+def resolve_maps(
+    maps: list[MemoryMap],
+    scope: str = "writable",
+    module: str | None = None,
+    range_start: int | None = None,
+    range_end: int | None = None,
+) -> list[MemoryMap]:
+    if scope not in SCOPES:
+        raise ValueError("scope musi być: writable, readable albo all")
+    if range_start is not None and range_end is not None and range_start >= range_end:
+        raise ValueError("range_start musi być mniejsze od range_end")
+    needle = module.lower() if module else None
+    selected: list[MemoryMap] = []
+    for entry in maps:
+        if scope == "writable" and not (entry.readable and entry.writable):
+            continue
+        if scope == "readable" and not entry.readable:
+            continue
+        if needle is not None and needle not in entry.name.lower():
+            continue
+        start, end = entry.start, entry.end
+        if range_start is not None:
+            start = max(start, range_start)
+        if range_end is not None:
+            end = min(end, range_end)
+        if start >= end:
+            continue
+        if start != entry.start or end != entry.end:
+            selected.append(MemoryMap(start=start, end=end, offset=entry.offset, prot=entry.prot, name=entry.name))
+        else:
+            selected.append(entry)
+    return selected
+
+
+def map_for(maps: list[MemoryMap], address: int) -> MemoryMap | None:
+    for entry in maps:
+        if entry.start <= address < entry.end:
+            return entry
+    return None
+
+
+def _matches(
+    compare: str,
+    current: int | float,
+    previous: int | float | None,
+    value: int | float | None,
+    extra: int | float | None,
+) -> bool:
+    if compare == "exact":
+        return current == value
+    if compare == "bigger_than":
+        return current > value  # type: ignore[operator]
+    if compare == "smaller_than":
+        return current < value  # type: ignore[operator]
+    if compare == "between":
+        return value < current < extra  # type: ignore[operator]
+    if compare == "increased":
+        return previous is not None and current > previous
+    if compare == "decreased":
+        return previous is not None and current < previous
+    if compare == "changed":
+        return previous is not None and current != previous
+    if compare == "unchanged":
+        return previous is not None and current == previous
+    if compare == "increased_by":
+        return previous is not None and (current - previous) == value
+    if compare == "decreased_by":
+        return previous is not None and (previous - current) == value
+    raise ValueError(f"nieznany compare: {compare}")
+
+
+def _finite(value: int | float) -> bool:
+    return not isinstance(value, float) or math.isfinite(value)
+
+
+def scan_first(
+    client: Ps4DebugClient,
+    pid: int,
+    value_type: str,
+    compare: str,
+    value: int | float | None,
+    extra: int | float | None,
+    maps: list[MemoryMap],
+    *,
+    aligned: bool = True,
+    max_candidates: int = 250000,
+    process_name: str = "",
+    title_id: str = "",
+) -> ScanOutcome:
+    if value_type not in VALUE_TYPES:
+        raise ValueError(f"nieznany value_type: {value_type}")
+    if compare not in FIRST_COMPARES:
+        raise ValueError(f"compare dla pierwszego skanu musi być: {', '.join(FIRST_COMPARES)}")
+    if compare == "between" and (value is None or extra is None):
+        raise ValueError("between wymaga value i extra")
+    if compare != "between" and value is None:
+        raise ValueError(f"{compare} wymaga value")
+    if max_candidates < 1:
+        raise ValueError("max_candidates musi być >= 1")
+    if not maps:
+        raise ScanError("brak map do skanu w wybranym zakresie")
+    value = _normalize_float_bound(value_type, value)
+    extra = _normalize_float_bound(value_type, extra)
+
+    fmt, size = VALUE_TYPES[value_type]
+    started = time.monotonic()
+    values: dict[int, int | float] = {}
+    bytes_scanned = 0
+    skipped_bytes = 0
+    maps_scanned = 0
+
+    for entry in maps:
+        if aligned:
+            start = ((entry.start + size - 1) // size) * size
+            end = (entry.end // size) * size
+        else:
+            start, end = entry.start, entry.end
+        if start >= end:
+            continue
+        maps_scanned += 1
+        if aligned:
+            block_size = max(size, (MAX_READ_CHUNK // size) * size)
+        else:
+            block_size = max(size, MAX_READ_CHUNK)
+        current_addr = start
+        while current_addr < end:
+            read_len = min(block_size, end - current_addr)
+            try:
+                data = client.read(pid, current_addr, read_len)
+            except Ps4DebugUnavailable:
+                raise
+            except Ps4DebugError:
+                skipped_bytes += read_len
+                if aligned:
+                    current_addr += read_len
+                else:
+                    advance = read_len - (size - 1)
+                    current_addr += advance if advance > 0 else read_len
+                continue
+            if len(data) != read_len:
+                skipped_bytes += read_len
+                if aligned:
+                    current_addr += read_len
+                else:
+                    advance = read_len - (size - 1)
+                    current_addr += advance if advance > 0 else read_len
+                continue
+            bytes_scanned += read_len
+            step = size if aligned else 1
+            limit = len(data) - size
+            for offset in range(0, limit + 1, step):
+                current = struct.unpack_from(fmt, data, offset)[0]
+                if not _finite(current):
+                    continue
+                if _matches(compare, current, None, value, extra):
+                    address = current_addr + offset
+                    values[address] = current
+                    if len(values) > max_candidates:
+                        raise ScanError(
+                            f"za dużo kandydatów (> {max_candidates}); zawęź zakres/moduł "
+                            "lub wybierz bardziej selektywną wartość"
+                        )
+            if aligned:
+                current_addr += read_len
+            else:
+                advance = read_len - (size - 1)
+                current_addr += advance if advance > 0 else read_len
+
+    if bytes_scanned == 0:
+        raise ScanError("nie udało się odczytać żadnego bloku pamięci")
+    state = ScanState(
+        scan_id=uuid.uuid4().hex[:8],
+        pid=pid,
+        process_name=process_name,
+        title_id=title_id,
+        value_type=value_type,
+        values=values,
+        maps=list(maps),
+    )
+    return ScanOutcome(
+        state=state,
+        candidates=len(values),
+        bytes_scanned=bytes_scanned,
+        skipped_bytes=skipped_bytes,
+        maps_scanned=maps_scanned,
+        elapsed_s=round(time.monotonic() - started, 3),
+    )
+
+
+def _check_process_identity(client: Ps4DebugClient, state: ScanState) -> None:
+    try:
+        info = client.process_info(state.pid)
+    except Ps4DebugUnavailable:
+        raise
+    except Ps4DebugError as error:
+        raise ProcessChangedError(f"proces PID {state.pid} nie istnieje lub nie odpowiada: {error}") from error
+    if info.name != state.process_name or (state.title_id and info.title_id != state.title_id):
+        raise ProcessChangedError(
+            f"proces PID {state.pid} zmienił tożsamość: było {state.process_name!r}/{state.title_id!r}, "
+            f"jest {info.name!r}/{info.title_id!r}; uruchom nowy scan_start"
+        )
+
+
+def scan_filter(
+    client: Ps4DebugClient,
+    state: ScanState,
+    compare: str,
+    value: int | float | None,
+    extra: int | float | None,
+) -> FilterOutcome:
+    if compare not in FILTER_COMPARES:
+        raise ValueError(f"compare musi być: {', '.join(FILTER_COMPARES)}")
+    needs_value = compare in ("exact", "bigger_than", "smaller_than", "between", "increased_by", "decreased_by")
+    if needs_value and value is None:
+        raise ValueError(f"{compare} wymaga value")
+    if compare == "between" and extra is None:
+        raise ValueError("between wymaga value i extra")
+    value = _normalize_float_bound(state.value_type, value)
+    extra = _normalize_float_bound(state.value_type, extra)
+
+    _check_process_identity(client, state)
+    started = time.monotonic()
+    fmt, size = VALUE_TYPES[state.value_type]
+    addresses = sorted(state.values)
+    new_values: dict[int, int | float] = {}
+    unreadable = 0
+    groups: dict[int, list[int]] = {}
+    for address in addresses:
+        block_start = address & ~(MAX_READ_CHUNK - 1)
+        groups.setdefault(block_start, []).append(address)
+
+    for block_start, group in groups.items():
+        if len(group) >= 8:
+            first_addr, last_end = group[0], group[-1] + size
+            entry = map_for(state.maps, first_addr)
+            if (
+                entry is not None
+                and entry.start <= first_addr
+                and last_end <= entry.end
+                and all(entry.start <= addr < entry.end for addr in group)
+            ):
+                read_start = max(block_start, entry.start)
+                read_end = min(block_start + MAX_READ_CHUNK, entry.end)
+                try:
+                    data = client.read(state.pid, read_start, read_end - read_start)
+                except Ps4DebugUnavailable:
+                    raise
+                except Ps4DebugError:
+                    unreadable += len(group)
+                    continue
+                for address in group:
+                    offset = address - read_start
+                    if offset < 0 or offset + size > len(data):
+                        unreadable += 1
+                        continue
+                    current = struct.unpack_from(fmt, data, offset)[0]
+                    if not _finite(current):
+                        continue
+                    if _matches(compare, current, state.values[address], value, extra):
+                        new_values[address] = current
+                continue
+        for address in group:
+            try:
+                data = client.read(state.pid, address, size)
+            except Ps4DebugUnavailable:
+                raise
+            except Ps4DebugError:
+                unreadable += 1
+                continue
+            if len(data) != size:
+                unreadable += 1
+                continue
+            current = struct.unpack(fmt, data)[0]
+            if not _finite(current):
+                continue
+            if _matches(compare, current, state.values[address], value, extra):
+                new_values[address] = current
+
+    return FilterOutcome(
+        values=new_values,
+        before=len(addresses),
+        after=len(new_values),
+        unreadable=unreadable,
+        elapsed_s=round(time.monotonic() - started, 3),
+    )

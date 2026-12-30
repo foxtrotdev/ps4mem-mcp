@@ -1,0 +1,14 @@
+#!/usr/bin/python3
+"""Launcher for OpenCode: use Apple's /usr/bin/python3 for PS4 LAN access."""
+
+import os
+import sys
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if ROOT not in sys.path:
+    sys.path.insert(0, ROOT)
+
+from ps4mem_mcp.server import main
+
+if __name__ == "__main__":
+    raise SystemExit(main())
