@@ -1,4 +1,4 @@
-"""Read-only MCP stdio server for PS4 process memory scanning (ps4debug)."""
+"""MCP stdio server for PS4 process memory reading, scanning, writing and freezing (ps4debug)."""
 
 from __future__ import annotations
 
@@ -125,7 +125,7 @@ TOOLS = [
     },
     {
         "name": "write_memory",
-        "description": "Zapis wartości do pamięci procesu (max 4096 B): type=float/double/u8..i64 z value liczbowym/stringiem albo type=hex z value hex. Odczytuje przed/po i weryfikuje zapis. Używaj świadomie, tylko lokalny single-player.",
+        "description": "Zapis wartości do pamięci procesu (max 4096 B): type=u8..i64 z value liczbą lub stringiem, type=float/double z value liczbą, type=hex z value hex. Odczytuje przed/po i weryfikuje zapis. Używaj świadomie, tylko lokalny single-player.",
         "inputSchema": {
             "type": "object",
             "properties": {

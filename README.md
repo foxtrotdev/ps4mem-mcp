@@ -1,32 +1,43 @@
-# ps4mem — MCP do skanu i modyfikacji pamięci PS4 (ps4debug)
+# ps4mem — MCP do pamięci PS4 przez ps4debug
 
-Lokalny serwer MCP (stdio) dla OpenCode: łączy się z jailbroken PS4 przez `ps4debug`
-(port 744) i pozwala czytać mapy/pamięć procesu, prowadzić skan wartości liczbowych
-(exact → decreased itd.), jawnie zapisywać wartości przez `write_memory` (z odczytem
-przed/po i weryfikacją) oraz zamrażać je przez `freeze_start`/`freeze_stop` (wątek w tle
-w procesie MCP nadpisuje adres co `interval_ms`). Zaprojektowany do znajdowania i
-modyfikowania HP w Vampire Survivors, działa też dla dowolnej gry na PS4. Brak
-attach/debuggera; lokalny single-player. Freeze żyje tylko z procesem MCP (po restarcie
-MCP trzeba włączyć ponownie).
+Lokalny serwer MCP (stdio), m.in. dla OpenCode. Łączy się z jailbroken PS4 przez
+`ps4debug` (port 744) i pozwala:
+
+- czytać mapy i pamięć procesu,
+- skanować wartości liczbowe (`exact` → `decreased` itd.),
+- jawnie zapisywać wartości przez `write_memory` (z odczytem przed/po i weryfikacją),
+- zamrażać wartości na czas działania procesu MCP (`freeze_start`/`freeze_stop`).
+
+Serwer powstał z myślą o Vampire Survivors; narzędzia działają na procesy PS4
+udostępniane przez `ps4debug`. Nie używa attach ani debuggera. Przeznaczony do
+lokalnego single-playera. Freeze żyje tylko z procesem MCP — po jego restarcie trzeba
+włączyć zamrożenie ponownie.
 
 ## Wymagania
 
-- Python >= 3.9 + `uv` (projekt nie ma zależności runtime).
-- Jailbroken PS4 z GoldHEN i wczytanym payloadem **`ps4debug`** (albo nowszym
-  **`ps4debug-NG`**, który ma lepsze zarządzanie klientami i jest wire-compatible; obsługuje
-  m.in. firmware 11.00, port 744). Zalecany: `ps4debug-NG v1.3.5`
-  (`ps4debug-ng_v1.3.5_release_2026-12-19.bin` z https://github.com/Pharaoh2k/ps4debug-NG/releases).
-  Kompatybilny jest też GoldHEN `ps4debug v1.1.19`.
-- Payload wczytuje się jak dotychczas przez **GoldHEN BinLoader (port 9090)**; po restarcie
-  PS4 trzeba go wczytać ponownie. **Nie testuj portu 9090** pustym połączeniem (`nc -z`,
-  skaner portów) — BinLoader może przyjąć je za payload i przestać działać. MCP sam nie
-  dotyka 9090 ani 9021; łączy się wyłącznie z portem ps4debug (domyślnie 744).
+- **Python >= 3.9** — projekt nie ma zależności runtime. `uv` jest opcjonalne.
+- **Jailbroken PS4 z GoldHEN** i wczytanym payloadem `ps4debug` lub nowszym
+  `ps4debug-NG` (port 744). Zalecany jest `ps4debug-NG v1.3.5`, który obsługuje
+  m.in. firmware 11.00 i ma lepsze zarządzanie klientami. Kompatybilny jest też
+  GoldHEN `ps4debug v1.1.19`.
+- Payload wczytuje się przez **GoldHEN BinLoader (port 9090)**. Po restarcie PS4
+  trzeba wczytać go ponownie.
 
-Lokalnie pobrane payloady leżą poza repo w `~/.local/state/ps4mem/payloads/`:
-- `ps4debug-ng_v1.3.5_release_2026-12-19.bin` (3 178 096 B, SHA-256
-  `e86090e5457e469b665b6e699a5938f5f304f81552b2551ebc64322139355b53`) — zalecany,
-- `ps4debug_v1.1.19.bin` (84 936 B, SHA-256
-  `8af40c2412768bb2cd64c46b9913ee2f7ff2f076c98f6a2f5c7c0534aee15b2e`) — fallback.
+> **Nie testuj portu 9090 pustym połączeniem** (`nc -z`, skaner portów). BinLoader
+> może przyjąć takie połączenie za payload i przestać działać. MCP łączy się wyłącznie
+> z portem ps4debug (domyślnie 744).
+
+### Payloady
+
+Payloady nie są dołączone do repo. Pobierz `ps4debug-NG v1.3.5` z
+[releases projektu ps4debug-NG](https://github.com/Pharaoh2k/ps4debug-NG/releases)
+i trzymaj pliki poza repo, np. w `~/.local/state/ps4mem/payloads/`. Sprawdź rozmiar
+i SHA-256:
+
+- `ps4debug-ng_v1.3.5_release_2026-12-19.bin` — 3 178 096 B, SHA-256
+  `e86090e5457e469b665b6e699a5938f5f304f81552b2551ebc64322139355b53` (zalecany)
+- `ps4debug_v1.1.19.bin` — 84 936 B, SHA-256
+  `8af40c2412768bb2cd64c46b9913ee2f7ff2f076c98f6a2f5c7c0534aee15b2e` (fallback)
 
 ## Konfiguracja
 
@@ -34,27 +45,31 @@ Lokalnie pobrane payloady leżą poza repo w `~/.local/state/ps4mem/payloads/`:
 |---|---|---|
 | `PS4MEM_HOST` | `192.168.1.50` | IP PS4 (placeholder — ustaw adres swojej konsoli) |
 | `PS4MEM_PORT` | `744` | port ps4debug |
-| `PS4MEM_TIMEOUT` | `10` | timeout **pojedynczego żądania** ps4debug (connect/send/recv), nie całego skanu |
-| `PS4MEM_MAX_CANDIDATES` | `250000` | maks. kandydatów pierwszego skanu |
+| `PS4MEM_TIMEOUT` | `10` | timeout pojedynczej operacji sieciowej ps4debug (connect/send/recv), nie całego skanu |
+| `PS4MEM_MAX_CANDIDATES` | `250000` | maks. liczba kandydatów pierwszego skanu |
 | `PS4MEM_TITLE_ID` | — | opcjonalny title ID gry (np. `CUSA47783`), gdy auto-wybór jest niejednoznaczny |
+| `PS4MEM_RATE_LIMIT` | `120` | maks. liczba wywołań narzędzi w oknie (`diagnostics` nie jest liczony) |
+| `PS4MEM_RATE_WINDOW` | `10` | długość okna rate limitu w sekundach |
 
-`scan_start`/`scan_filter` mogą trwać wiele sekund/minut (pełny skan map przez bloki 64 KiB);
-zawężaj `scope`/`module`/`range_start`/`range_end`, jeśli skan jest zbyt wolny.
+`scan_start` i `scan_filter` mogą trwać wiele sekund lub minut — pełny skan czyta mapy
+blokami po 64 KiB. Zawężaj `scope`, `module`, `range_start`/`range_end`, jeśli skan
+jest zbyt wolny.
 
 ## Rejestracja w OpenCode
 
+Podmień `192.168.1.50` na adres swojej PS4 oraz `/path/to/ps4mem-mcp` na ścieżkę
+do tego repo:
+
 ```sh
-opencode mcp add ps4mem --global -- /path/to/ps4mem-mcp/bin/ps4mem-mcp
+opencode mcp add ps4mem --global --env PS4MEM_HOST=192.168.1.50 -- /path/to/ps4mem-mcp/bin/ps4mem-mcp
 opencode mcp list
 ```
 
-Launcher `bin/ps4mem-mcp` używa shebangu `#!/usr/bin/python3` (Apple Python 3.9).
-Na tym Macu Python z `uv`/Homebrew (3.12–3.15) łączył się do portu 744, ale nie
-odbierał odpowiedzi z PS4 (timeout); Apple `/usr/bin/python3` działa stabilnie.
-Kod jest zgodny z Pythonem >= 3.9.
+Powyższy przykład dotyczy powłoki POSIX (macOS/Linux). Plik `bin/ps4mem-mcp` ma
+w repo prawo wykonywania; jeśli go brakuje, użyj `chmod +x`.
 
-Ręcznie w `~/.config/opencode/opencode.json` (V2: `mcp.servers`);
-podmień `192.168.1.50` na adres swojej PS4:
+Możesz też dodać wpis ręcznie w `~/.config/opencode/opencode.json`
+(V2: `mcp.servers`):
 
 ```jsonc
 {
@@ -72,50 +87,114 @@ podmień `192.168.1.50` na adres swojej PS4:
 }
 ```
 
-## Narzędzia (15: odczyt, skan, zapis, freeze, monitoring)
+Launcher `bin/ps4mem-mcp` ma shebang `#!/usr/bin/python3` (na macOS Apple Python 3.9).
+Kod jest zgodny z Pythonem >= 3.9. Na macOS Python z Homebrew/uv w testach nie
+odbierał odpowiedzi z portu 744, dlatego launcher celowo używa `/usr/bin/python3`.
+Na Linuxie bez `/usr/bin/python3` uruchom `python3 -m ps4mem_mcp.server` z katalogu
+repo albo popraw shebang.
 
-Adresy w JSON są stringami `"0x..."`. `u64`/`i64` są stringami dziesiętnymi (bez utraty
-precyzji), pozostałe typy to liczby. Przekroczenie limitów to błąd `MCP error -32602`,
-nie ciche przycięcie.
+### Pierwsze sprawdzenie
+
+1. Uruchom `status`. Oczekuj `ok: true` i wersji ps4debug; `active_app` wskazuje grę,
+   jeśli jest uruchomiona i udało się jednoznacznie wybrać proces gry.
+2. Jeśli dostaniesz `ok: false` albo błąd połączenia, sprawdź `PS4MEM_HOST`, stan PS4,
+   wczytany payload i port `744`. Nie testuj portu `9090` pustym połączeniem.
+3. `processes` pokaże procesy, a `maps` — mapy pamięci wybranego procesu.
+
+## Narzędzia (15)
+
+Adresy w JSON są stringami `"0x..."`. W wynikach `u64`/`i64` są stringami dziesiętnymi
+(bez utraty precyzji), a pozostałe typy — liczbami. Wyjątek: `NaN`/`Inf` dla
+`float`/`double` są zwracane jako string. W argumentach `write_memory` i `freeze_start`
+typy całkowite (`u8`..`i64`) przyjmują liczbę albo string (dziesiętny lub `0x...`);
+`float`/`double` wymagają liczby. `expected_before` używa tego samego formatu co
+`value` (dla `float`/`double` porównanie przez `math.isclose`: `rel_tol=1e-5`,
+`abs_tol=1e-6`).
+
+Przekroczenie limitów argumentów zwraca `isError: true` z komunikatem
+`MCP error -32602`. Błędy połączenia z PS4/ps4debug oraz rate limit zwracają
+komunikat `Błąd ps4mem: ...`. Wyjątek: w `read_many` błąd pojedynczego adresu wraca
+jako element `{address, error}` w `items`, bez `isError` — sprawdzaj wyniki.
+
+### Odczyt i skan
 
 | Narzędzie | Opis |
 |---|---|
-| `status` | host/port/wersja ps4debug, liczba procesów, aktywna gra (`active_app`). Gdy konsola nieosiągalna: normalny wynik `{ok:false, error, hint}` (nie `isError`). |
-| `processes` | lista `{pid, name, title_id?}`; opcjonalny `filter`. |
-| `maps` | mapy procesu (`process?`, `scope` = `writable`/`readable`/`all`, `module?`, `limit?` ≤ 500). Domyślnie `writable`. |
-| `read_memory` | odczyt `address`, `length` 1..65536 B, `type` = `hex`/`u8`..`i64`/`float`/`double`; `hex` to podgląd max 256 B (`truncated`). |
-| `read_many` | odczyt wielu adresów na jednym połączeniu: `items` (max 64), każdy `{address, length?, type?}`, łącznie max 65 536 B. Zamiennik pętli `read_memory`. |
-| `write_memory` | zapis `address`, `type`, `value`: dla typu liczbowego liczba/string (`u64`/`i64` string, float/double liczba), dla `hex` string hex; max 4096 B. Odczytuje `before`/`after` i zwraca `verified` (zgodność odczytu po zapisie). Opcjonalny `expected_before` (ten sam format co `value`) przerywa zapis, jeśli obecna wartość się nie zgadza. Wymaga mapy `writable`. |
-| `undo_last` | cofa ostatni zapis z historii (max 50): wymaga zgodności procesu, mapy `writable`, braku aktywnego freeze na adresie i obecnych bajtów równych zapisanym. |
-| `diagnostics` | monitoring bez łączenia z PS4: liczniki wywołań/błędów, stan połączenia i breakera, limity, aktywne freeze, ostatnie błędy. |
-| `freeze_start` | `address`, `type`, `value`, opcjonalnie `process`, `expected_before`, `interval_ms` 50..5000 (domyślnie 200), `ttl_s` (auto-stop po sekundach). Weryfikuje pierwszy zapis i uruchamia wątek nadpisujący wartość na **jednym trwałym połączeniu**; zwraca `freeze_id`. Limit 4 aktywnych freeze (każdy zajmuje 1 slot ps4debug). |
-| `freeze_stop` | `freeze_id` → zatrzymuje wątek; zwraca `stopped`, `stop_reason`, `writes`, `errors`, `last_error`. |
+| `status` | Host/port, wersja ps4debug, liczba procesów i aktywna gra (`active_app`). Gdy konsola jest nieosiągalna, zwraca normalny wynik `{ok:false, error, hint}` (nie `isError`). |
+| `processes` | Lista `{pid, name, title_id?}`; opcjonalny filtr tekstowy `filter`. |
+| `maps` | Mapy procesu: `process?`, `scope` = `writable`/`readable`/`all`, `module?`, `limit?` ≤ 500 (domyślnie 100). Domyślny zakres to `writable`. |
+| `read_memory` | Odczyt `address`, `length` 1..65536 B (domyślnie 16; minimum to rozmiar wybranego typu), `type` = `hex`/`u8`..`i64`/`float`/`double`. Dla `hex` podgląd ma max 256 B (`truncated`). |
+| `read_many` | Odczyt wielu adresów na jednym połączeniu: `items` (max 64), każdy `{address, length?, type?}`, łącznie max 65 536 B. Zamienia pętlę `read_memory`. |
+| `scan_start` | Pierwszy skan. Wymagane: `value_type`, `compare` ∈ `exact`/`bigger_than`/`smaller_than`/`between` oraz `value` (dla `between` także `extra`). Opcjonalne: `process`, `scope`, `module`, `range_start`, `range_end`, `aligned` (domyślnie `true`). Zwraca `scan_id`, liczbę kandydatów, `bytes_scanned`, `skipped_bytes`, `elapsed_s` i próbkę 20 wyników. |
+| `scan_filter` | Filtr kandydatów. Wymagane: `scan_id`, `compare` ∈ `exact`/`bigger_than`/`smaller_than`/`between`/`increased`/`decreased`/`changed`/`unchanged`/`increased_by`/`decreased_by` (oraz `value`/`extra` zależnie od porównania). Sprawdza ten sam PID/`title_id`; błąd zostawia poprzedni stan, a zmiana procesu unieważnia skan. |
+| `scan_results` | Strona wyników (`scan_id`, `offset?`, `limit?` ≤ 200) bez łączenia z konsolą. |
+| `scan_close` | Zamyka aktywny skan. |
+
+### Zapis, freeze i diagnostyka
+
+| Narzędzie | Opis |
+|---|---|
+| `write_memory` | Zapis `address`, `type`, `value` (max 4096 B): typy całkowite przyjmują liczbę lub string, `float`/`double` liczbę, `hex` — string hex. Odczytuje `before`/`after` i zwraca `verified` (zgodność odczytu po zapisie). Opcjonalne `expected_before` przerywa zapis, gdy obecna wartość się nie zgadza. Wymaga mapy `writable`; sprawdza ją i zwraca błąd, jeśli adres nie jest zapisywalny (`maps` domyślnie pokazuje zapisywalne mapy). |
+| `undo_last` | Cofa ostatni zapis z historii (max 50), jeśli zgadza się proces, mapa `writable`, brak jest aktywnego freeze na adresie i obecne bajty są równe zapisanym. Do historii trafia tylko zapis z `verified: true` i odczytanym `before`. |
+| `freeze_start` | `address`, `type`, `value`, opcjonalnie `process`, `expected_before`, `interval_ms` 50..5000 (domyślnie 200) oraz `ttl_s` (opcjonalny auto-stop po sekundach; pomiń, aby działał bez limitu). Weryfikuje pierwszy zapis i uruchamia wątek nadpisujący wartość na jednym trwałym połączeniu; zwraca `freeze_id`. Limit 4 aktywnych freeze (każdy zajmuje slot ps4debug). |
+| `freeze_stop` | `freeze_id` — zatrzymuje wątek i zwraca `stopped`, `stop_reason`, `writes`, `errors`, `last_error`. |
 | `freeze_list` | Lista freeze w procesie MCP (`active`, `items` z `running`, `ttl_s`, `remaining_s`, `stop_reason`, `writes`, `errors`, `last_error`, `started_s`). |
-| `scan_start` | pierwszy skan: `value_type`, `compare` ∈ `exact`/`bigger_than`/`smaller_than`/`between`, `value` (+ `extra` dla `between`), opcjonalnie `process`, `scope`, `module`, `range_start`, `range_end`, `aligned` (domyślnie `true`). Zwraca `scan_id`, liczbę kandydatów, `bytes_scanned`, `skipped_bytes`, `elapsed_s`, próbkę 20 wyników. |
-| `scan_filter` | filtr po kandydatach: `scan_id`, `compare` ∈ `exact`/`bigger_than`/`smaller_than`/`between`/`increased`/`decreased`/`changed`/`unchanged`/`increased_by`/`decreased_by`, `value`/`extra`. Sprawdza ten sam PID/`title_id`; błąd zostawia poprzedni stan, zmiana procesu unieważnia skan. |
-| `scan_results` | strona wyników (`scan_id`, `offset?`, `limit?` ≤ 200), bez łączenia z konsolą. |
-| `scan_close` | zamyka aktywny skan. |
+| `diagnostics` | Monitoring bez łączenia z PS4: liczniki wywołań/błędów, stan połączenia i breakera, limity narzędzi, aktywne freeze, liczba wpisów undo i ostatnie błędy. |
 
-Jeden aktywny skan na proces MCP; udany `scan_start` zastępuje poprzedni. Stan skanu jest
-tylko w pamięci procesu MCP (po restarcie MCP trzeba zeskanować od nowa).
+Jeden aktywny skan na proces MCP; udany `scan_start` zastępuje poprzedni. Stan skanu
+żyje tylko w pamięci procesu MCP — po restarcie trzeba zeskanować od nowa.
 
-## Flow: HP w Vampire Survivors
+## Przykład: HP w Vampire Survivors
 
-1. Wczytaj `ps4debug-ng_v1.3.5_release_2026-12-19.bin` (albo `ps4debug_v1.1.19.bin`) na PS4
-   (GoldHEN BinLoader 9090).
-2. `status` → `ok:true`, `active_app` = gra (np. `eboot.bin`, `CUSA...`).
-3. Uruchom run i sprawdź początkowe HP postaci (np. 100/120 zależnie od postaci/ulepszeń).
-4. `scan_start` np. `{ "value_type": "float", "compare": "exact", "value": 120 }`
-   (jeśli 0 wyników spróbuj `double`/`u32`).
-5. Weź obrażenia, wejdź w pauzę i `scan_filter` `{ "scan_id": "...", "compare": "decreased" }`.
-   Powtarzaj, aż zostanie kilka adresów.
-6. `scan_results` → adresy i wartości; `read_memory` możesz sprawdzić sąsiednie pola
-   (`maxHp` itd.).
-7. Zapis: `write_memory` np. `{ "process": 75, "address": "0x2c42c6700",
-   "type": "float", "value": 5000 }` → odczyt `before`/`after`, `verified: true`.
-8. Zamrożenie: `freeze_start` z tym samym adresem/typem/wartością (np. `5000`,
-   `interval_ms: 200`) → `freeze_id`; `freeze_stop` z tym `freeze_id` kończy.
-   Freeze nie przetrwa restartu procesu MCP.
+1. Wczytaj payload na PS4 przez GoldHEN BinLoader (9090).
+2. Wywołaj `status` → `ok: true`, `active_app` wskazuje grę. Jeśli jest kilka
+   procesów, podaj `process` (PID, nazwę lub `title_id`).
+3. Uruchom run i sprawdź początkowe HP postaci (np. 100 lub 120).
+4. `scan_start` np. `{ "value_type": "float", "compare": "exact", "value": 120 }`.
+   Jeśli nie ma wyników, spróbuj `double` lub `u32`.
+5. Weź obrażenia, wejdź w pauzę i zawęź skan:
+   `scan_filter` `{ "scan_id": "...", "compare": "decreased" }`. Powtarzaj, aż
+   zostanie kilka adresów.
+6. `scan_results` pokaże adresy i wartości. `read_memory` sprawdzi sąsiednie pola
+   (np. `maxHp`).
+7. Zapis przez `write_memory`: podaj aktualny `process`, `address`, `type`, `value`
+   oraz `expected_before` z odczytu. Sprawdź `before`, `after` i `verified`; jeśli
+   wynik nie jest potwierdzony, nie zakładaj, że zapis się udał. `undo_last` może
+   cofnąć ostatni zweryfikowany zapis, jeśli spełnione są warunki cofnięcia.
+8. `freeze_start` z tym samym adresem, typem i wartością (np. `interval_ms: 200`)
+   zwróci `freeze_id`; `freeze_stop` kończy zamrażanie. Freeze nie przetrwa restartu
+   procesu MCP.
+
+Przykład żądania zapisu (PID i adres są ulotne — użyj wartości z bieżącego runu):
+
+```json
+{
+  "process": 75,
+  "address": "0x2c42c6700",
+  "type": "float",
+  "value": 5000,
+  "expected_before": 100
+}
+```
+
+## Bezpieczeństwo i ograniczenia
+
+- **Trwały klient** dla zwykłych narzędzi i osobne połączenie dla każdego freeze
+  (max 4). Circuit breaker wspólnego klienta po 3 błędach blokuje próby połączenia
+  przez 60 s. Freeze mają osobne połączenia i zatrzymują się po 5 błędach z rzędu.
+- **`expected_before` i mapa `writable`** chronią zapis przed przypadkowym trafieniem
+  w inną wartość lub mapę. Zapis i freeze modyfikują pamięć procesu — mogą uszkodzić
+  grę lub postęp, jeśli trafisz w zły adres. Korzystaj z `expected_before` i sprawdzaj
+  `verified`.
+- **Rate limit** domyślnie 120 wywołań na 10 s; `read_many` zastępuje pętlę
+  `read_memory`, a `ttl_s` pozwala ograniczyć czas freeze.
+- **Nie rób setek wywołań narzędzi w pętli.** Bezpieczniki ograniczają skutki, ale
+  nie zastępują rozwagi.
+- **Nie freeze'uj pól statystyk** — w testach na żywo blok statystyk zmieniał adres po
+  level-upie; zamrażaj tylko potwierdzone, stabilne obiekty (np. HP).
+- **Adresy są ulotne** między runami i restartami gry. Przed zapisem porównaj wartości
+  z panelem gry; przy śmieciach (np. `-9e36`) przerwij.
+- **Nie testuj portu 9090 pustym połączeniem** — patrz sekcja „Wymagania”.
 
 ## Testy
 
@@ -123,127 +202,8 @@ tylko w pamięci procesu MCP (po restarcie MCP trzeba zeskanować od nowa).
 python3 -m unittest discover -s tests -v
 ```
 
-Testy używają fałszywego serwera TCP `ps4debug` (`tests/fake_ps4debug.py`) i nie łączą się
-z konsolą. Obejmują protokół (w tym zapis/odczyt i zamykanie klienta ze zwalnianiem slotu),
-skan pierwszy (typy, wyrównanie, zakresy, `skipped_bytes`, limit kandydatów), filtry
-(w tym atomowość i zmianę procesu) oraz serwer MCP (stdio, walidację argumentów, pełny
-flow skanu, `write_memory` float/hex z weryfikacją, `freeze_start`/`freeze_stop`/
-`freeze_list` z nadpisywaniem w tle i limitem połączeń, `float exact` dla wartości
-zaokrąglonych do float32, `u64` jako string, auto-wybór gry z pominięciem homebrew
-`SSTH`/`ITEM`, trwałe połączenie i circuit breaker, `expected_before`, `read_many`,
-`undo_last`, rate limit, `diagnostics`, `ttl_s` freeze) — łącznie 40 testów.
+Testy używają fałszywego serwera TCP `ps4debug` (`tests/fake_ps4debug.py`), nie łączą
+się z konsolą i nie wymagają PS4. Obejmują protokół, skaner, filtry, zapis, freeze,
+`read_many`, `undo_last`, rate limit i `diagnostics` — łącznie 40 testów.
 
-## Weryfikacja live (29.12.2026)
-
-Po restarcie PS4 wczytano `ps4debug-NG v1.3.5` przez GoldHEN BinLoader 9090. Przez MCP
-(`tools["ps4mem"]`) sprawdzono `status` (`ok:true`, wersja `1.3`, 63 procesy), `processes`,
-`maps` (222 mapy dla procesu testowego), `read_memory` (16 B) oraz pełny flow skanu na
-procesie testowym (4 KiB): `scan_start` → 1 kandydat, `scan_results`, `scan_filter unchanged`
-(1→1), `scan_close`. Gdy gra nie jest uruchomiona, `active_app` jest `null` (homebrew
-`SSTH00001` nie jest brany za grę).
-
-Dodatkowo na żywo w Vampire Survivors (Krochi, `CUSA47783`, PID 75): pierwszy skan
-`float` w `ScriptingGetMem` z zakresem 60–160 dał 43 867 kandydatów, po obrażeniach
-`scan_filter decreased` zawęził do 375, potem do 7 — HP to `float` pod adresem
-`0x2c42c6700` (wartość spadła `83.1` → `69.6`). Adres jest ulotny (nowy run/restart
-może go zmienić); można go odczytywać przez `read_memory type=float`. Zapis
-`write_memory` (`float 100`) ustawił i zweryfikował HP = `100.0` (`0000c842`), a
-`freeze_start` (`float 5000`, `interval_ms: 200`) podtrzymuje HP = `5000` (test mockowy
-`test_freeze_start_writes_periodically_and_stop`). Na żywo freeze działa: po starcie
-odczyty `133.1` (chwilowe nadpisanie przez grę) → `5000.0` → `5000.0`. Freeze używa
-jednego trwałego połączenia ps4debug (nie otwiera nowego co tick), żeby nie przeciążyć
-accept-loop NG; po incydencie ze starą wersją (1526 zapisów, 5 timeoutów) potrzebny był
-restart PS4 i ponowne wczytanie payloadu. Po poprawce (persistent connection) live:
-nowy run PID 71, HP `0x2c4cd8700`, freeze `eef0d9b5` (`interval_ms:200`) po 7.3 s miał
-`writes=36, errors=0, running=true`, a odczyt HP = `5000.0`.
-
-## Bezpieczniki (0.4.0)
-
-- **Jeden trwały klient ps4debug** dla wszystkich zwykłych narzędzi (`status`, `processes`,
-  `maps`, `read_memory`, `write_memory`, `scan_*`, start `freeze_start`) — połączenie jest
-  współdzielone i blokowane, więc pętla wywołań MCP nie otwiera już nowego gniazda na każdy
-  odczyt. Freeze mają własne trwałe połączenia (max 4).
-- **Circuit breaker**: po 3 błędach połączenia/zamkniętych gniazdach narzędzia przez 60 s
-  nie próbują łączyć się z portem 744; zwracają komunikat o restarcie PS4 i ponownym
-  wczytaniu NG.
-- **`expected_before`** (opcjonalny w `write_memory`/`freeze_start`) — zapis tylko, gdy
-  bieżąca wartość równa się oczekiwanej; dodatkowo sprawdzane jest, że adres leży w mapie
-  `writable`.
-- **Rate limit narzędzi (0.4.0)** — domyślnie 120 wywołań / 10 s (`PS4MEM_RATE_LIMIT`,
-  `PS4MEM_RATE_WINDOW`); `diagnostics` jest z tego wyłączony.
-- **`ttl_s` dla freeze (0.4.0)** — auto-stop po zadanym czasie, `stop_reason` w `freeze_list`.
-- **`read_many` (0.4.0)** — do 64 adresów na jednym połączeniu zamiast pętli `read_memory`.
-- **`undo_last` (0.4.0)** — cofnięcie ostatniego zapisu z historii (max 50) po weryfikacji.
-- **`diagnostics` (0.4.0)** — liczniki, limity, breaker, błędy i aktywne freeze do monitoringu.
-- Nadal obowiązuje zasada: **nie robić setek wywołań narzędzi w pętli** — bezpieczniki
-  chronią przed skutkami, ale nie zastępują rozsądku.
-
-## Lessons learned — tylko rock solid (potwierdzone)
-
-**Potwierdzone testami mock (`python3 -m unittest discover -s tests -q` → 40 OK):**
-- Jeden trwały klient główny dla `status`/`processes`/`read_memory`/`write_memory`/
-  `scan_*` — `test_main_tools_reuse_one_connection` (1 połączenie na 3 wywołania).
-- Circuit breaker po 3 błędach blokuje próby na 60 s — `test_circuit_breaker_opens_after_three_failures`.
-- `expected_before` blokuje zapis przy niezgodności, a dla `float` akceptuje różnicę
-  1 ulp (`0.95` vs `0.950000047`) — `test_write_memory_float_and_hex_verified`.
-- `write_memory` wymaga mapy `writable` i zwraca `verified` po odczycie.
-- Freeze: limit 4 aktywnych, jedno trwałe połączenie na freeze, `ttl_s` auto-stop,
-  `expected_before`, `freeze_list`/`freeze_stop` — testy `test_freeze_*`.
-- `read_many` max 64 pozycji i 65 536 B na jednym połączeniu —
-  `test_read_many_multiple_items_single_connection`.
-- `undo_last` cofa ostatni zapis po weryfikacji procesu/mapy/bajtów —
-  `test_write_undo_last_restores_previous_value`.
-- Rate limit blokuje serię wywołań — `test_rate_limit_blocks_tool_storm`;
-  `diagnostics` pokazuje liczniki i limity — `test_diagnostics_reports_counters_limits_and_errors`.
-
-**Potwierdzone bezpośrednim odczytem live (30.12.2026, PID 85, `CUSA47783`):**
-- `ps4debug-NG v1.3.5` odpowiada na porcie 744 (protokół `1.3`); Apple `/usr/bin/python3`
-  łączył się i odbierał dane, Python z `uv`/Homebrew (3.12–3.15) kończył się timeoutem.
-- W bieżącym runie odczytano: HP `1 000 000`, Max Health `1 000 000`, Odnawianie `0.5`;
-  freeze HP `57f899e1`: `running: true`, `writes: 121`, `errors: 0`; `diagnostics`:
-  1 próba połączenia, 0 błędów, 0 `breaker_trips`, 0 `rate_limited`.
-- Adresy w tym runie: HP `0x2c431a700`, blok statystyk `0x2d23fd910`, Odnawianie
-  `0x2d23fd890`; są ulotne między runami.
-
-**Fakty incydentów (bez przypisywania przyczyny):**
-- Port 744 zwracał EOF po serii setek szybkich połączeń; po restarcie PS4 i ponownym
-  wczytaniu NG wrócił. Bloki statystyk zmieniały adresy/wartości między odczytami;
-  po zapisach w stare adresy obserwowano crash i „białych” wrogów. Przy `HP = 0` gra nie
-  przyjmowała obrażeń. To obserwacje, nie dowód przyczyny.
-
-## Hipotezy (nieweryfikowane — NIE zapisywać jako lekcji)
-
-Brak logów `klog`/`ps4debug` i kontrolowanych testów:
-
-- flood połączeń jako wyłączna przyczyna zablokowania portu 744 (możliwe też wyczerpanie
-  zasobów lub błąd NG),
-- zapisy w zwolnione bloki jako wyłączna przyczyna crasha i „białych” wrogów,
-- `HP = 0` zawsze daje invulnerability — wynika to tylko z zachowania tej wersji gry.
-
-## Zasady ostrożności (procedura, nie twierdzenia o przyczynie)
-
-1. Nie robić setek wywołań narzędzi w pętli; do wielu odczytów używać `read_many`/skanu
-   na jednym połączeniu. Objaw „pusta odpowiedź/EOF z 744”: zrestartować PS4 i wczytać NG.
-2. Przed zapisem używać `expected_before` i porównywać z panelem; przy śmieciowych
-   wartościach (np. `-9e36`) przerwać. Nie freeze'ować pól statystyk.
-3. Po restarcie/nowym runie adresy są inne — najpierw skan i weryfikacja kontekstu, potem
-   zapis; nie zgadywać offsetów.
-4. Nie przekraczać granic gry: Moc ~max `10`, Odnawianie ~min `0.1`, Pancerz ~cap `+50`;
-   Klątwa to utrudnienie; skrajne wartości psują balans/efekty.
-5. Freeze tylko po potwierdzeniu stabilnego obiektu; max 4, każde na własnym trwałym
-   połączeniu, zawsze z `freeze_stop`; nie przetrwa restartu MCP ani nowego runu.
-6. Payload `ps4debug-NG v1.3.5` przez GoldHEN BinLoader 9090 (nie testować 9090 pustym
-   połączeniem); po restarcie PS4 wczytać ponownie.
-
-## Stan końcowy sesji 30.12.2026 (nieukończone zadania)
-
-- Ostatni znany stan: port 744 `ps4debug-NG` zwracał EOF po serii setek połączeń
-  diagnostycznych — **wymaga restartu PS4 + ponownego wczytania NG** (to fakt
-  zaobserwowany; przyczyna nie jest w 100% ustalona).
-- W nowym runie (Max Health 200) **nie udało się** jeszcze ustawić HP/Max Health 5 000 000
-  ani boostów — przerwane przez zablokowanie NG. Nie wykonano zapisów w tym runie poza
-  odczytami.
-- Nie udało się namierzyć pól: `Magnes` (200→47), `Revivals` (EggDouble), poziomów
-  itemów (Księga/Unholy Vespers), ani rozdzielić `Greed`/`Curse` w starym bloku.
-- Nie udało się usunąć glitcha „białych” wrogów w starym runie bez restartu gry.
-- Git: `main` — historia `0.2.0` → `0.3.0` → `0.4.0` (patrz `git log`).
+Historia zmian: [CHANGELOG.md](CHANGELOG.md).

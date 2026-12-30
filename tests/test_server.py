@@ -212,7 +212,7 @@ class McpServerTests(unittest.TestCase):
             self.assertIn("expected_before", mismatch["content"][0]["text"])
             unchanged = payload(mcp.call("read_memory", {"address": "0x1100", "length": 4, "type": "float"}))
             self.assertEqual(unchanged["value"], 42.0)
-            # float32 0.95000004768 vs expected_before 0.95 (one ulp difference) should pass
+            # float32 0.95000004768 vs expected_before 0.95 (within float tolerance) should pass
             fake.write(0x1200, struct.pack("<f", 0.95000005))
             tolerant = payload(mcp.call("write_memory", {
                 "address": "0x1200", "type": "float", "value": 2, "expected_before": 0.95,

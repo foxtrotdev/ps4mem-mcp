@@ -81,7 +81,8 @@ Plan: `docs/superpowers/plans/2026-12-29-ps4mem-mcp.md`
 
 **Testy mock (40 OK):** trwały klient główny (`test_main_tools_reuse_one_connection`),
 circuit breaker (`test_circuit_breaker_opens_after_three_failures`), `expected_before`
-z tolerancją 1 ulp dla float (`test_write_memory_float_and_hex_verified`), freeze
+z tolerancją float/double przez `math.isclose` (`rel_tol=1e-5`, `abs_tol=1e-6`;
+`test_write_memory_float_and_hex_verified`), freeze
 (limit 4, własne połączenie, `ttl_s`, `expected_before`, `freeze_list`/`freeze_stop`),
 `read_many` (max 64 / 65 536 B), `undo_last`, rate limit, `diagnostics`.
 

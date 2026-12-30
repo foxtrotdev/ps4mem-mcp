@@ -1,4 +1,4 @@
-"""Minimal read-only TCP client for the ps4debug wire protocol."""
+"""Minimal TCP client for the ps4debug wire protocol."""
 
 from __future__ import annotations
 
@@ -69,7 +69,7 @@ def _cstr(raw: bytes) -> str:
 
 
 class Ps4DebugClient:
-    """One short-lived TCP connection to ps4debug; read-only commands only."""
+    """One TCP connection to ps4debug (read, scan support and write commands)."""
 
     def __init__(self, host: str, port: int = 744, timeout: float = 10.0) -> None:
         self.host = host

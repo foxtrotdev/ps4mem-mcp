@@ -18,8 +18,9 @@
   `ttl_s`, `remaining_s`, `stop_reason` (`stopped`/`ttl`/`process_changed`/`errors`).
   Test `test_freeze_ttl_auto_stops`; bezpośredni test `expected_before` dla freeze:
   `test_freeze_expected_before_mismatch_does_not_start`.
-- `expected_before`: tolerancja 1 ulp dla `float`/`double` (np. `0.95` vs
-  `0.950000047`) — test w `test_write_memory_float_and_hex_verified`.
+- `expected_before`: tolerancja dla `float`/`double` przez `math.isclose`
+  (`rel_tol=1e-5`, `abs_tol=1e-6`; np. `0.95` vs `0.950000047`) — test w
+  `test_write_memory_float_and_hex_verified`.
 - Razem **40 testów** `unittest`.
 
 ## 0.3.0 — 2026-12-30
