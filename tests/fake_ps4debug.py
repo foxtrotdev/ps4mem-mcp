@@ -6,6 +6,7 @@ import socket
 import socketserver
 import struct
 import threading
+import time
 from typing import Iterable
 
 from ps4mem_mcp.protocol import (
@@ -93,6 +94,11 @@ class _Handler(socketserver.BaseRequestHandler):
                 if data is None:
                     return
                 if state.write_bytes(pid, address, data):
+                    if state.write_delay_s:
+                        time.sleep(state.write_delay_s)
+                    if address in state.lose_write_ack_addrs:
+                        sock.close()
+                        return
                     sock.sendall(struct.pack("<I", CMD_SUCCESS))
                 else:
                     sock.sendall(struct.pack("<I", 0xF0000001))
@@ -143,6 +149,13 @@ class FakePs4Debug:
             for start, data in (regions or [])
         ]
         self.fail_read_addrs: set[int] = set()
+        self.fail_read_addrs_after_write: set[int] = set()
+        self.fail_write_addrs: set[int] = set()
+        self.lose_write_ack_addrs: set[int] = set()
+        self.write_override_addrs: dict[int, bytes] = {}
+        self.after_write_mutations: dict[int, dict[int, bytes]] = {}
+        self.write_delay_s = 0.0
+        self._written_starts: set[int] = set()
         self.fail_all_reads = False
         self.close_after_reads: int | None = None
         self.invalid_cmd_count = 0
@@ -185,6 +198,8 @@ class FakePs4Debug:
     def read_bytes(self, pid: int, address: int, length: int) -> bytes | None:
         if self.fail_all_reads or address in self.fail_read_addrs:
             return None
+        if address in self.fail_read_addrs_after_write and address in self._written_starts:
+            return None
         for start, data in self.regions:
             if start <= address and address + length <= start + len(data):
                 offset = address - start
@@ -193,10 +208,22 @@ class FakePs4Debug:
 
     def write_bytes(self, pid: int, address: int, payload: bytes) -> bool:
         del pid
+        if address in self.fail_write_addrs:
+            return False
         for start, data in self.regions:
             if start <= address and address + len(payload) <= start + len(data):
                 offset = address - start
                 data[offset:offset + len(payload)] = payload
+                override = self.write_override_addrs.get(address)
+                if override is not None and len(override) <= len(data) - offset:
+                    data[offset:offset + len(override)] = override
+                for target, mutation in self.after_write_mutations.get(address, {}).items():
+                    for region_start, region_data in self.regions:
+                        if region_start <= target and target + len(mutation) <= region_start + len(region_data):
+                            target_offset = target - region_start
+                            region_data[target_offset:target_offset + len(mutation)] = mutation
+                            break
+                self._written_starts.add(address)
                 return True
         return False
 

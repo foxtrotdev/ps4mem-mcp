@@ -21,14 +21,17 @@ from .scanner import (
     FILTER_COMPARES,
     FIRST_COMPARES,
     MAX_SAMPLE,
+    PATTERN_MAX_BYTES,
     SCOPES,
     VALUE_TYPES,
     ProcessChangedError,
     ScanError,
     ScanState,
+    find_pattern,
     format_value,
     map_for,
     parse_address,
+    parse_pattern,
     parse_typed_value,
     resolve_maps,
     scan_filter,
@@ -51,6 +54,8 @@ _TOKEN_OR_STRING = {
 }
 _READ_MANY_MAX_ITEMS = 64
 _READ_MANY_MAX_TOTAL_BYTES = 65536
+_WRITE_MANY_MAX_ITEMS = 64
+_WRITE_MANY_MAX_TOTAL_BYTES = 65536
 
 TOOLS = [
     {
@@ -143,6 +148,55 @@ TOOLS = [
         },
     },
     {
+        "name": "write_many",
+        "description": "Write multiple values over one connection (max 64 items, max 65536 B total; item = address, type, value, optional expected_before). Preflight validates all maps and expected_before guards before any write; stops on the first mismatch/error and records confirmed/uncertain items as one batch undo entry. Use consciously, local single-player only.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "process": _PROCESS_SCHEMA,
+                "items": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": _WRITE_MANY_MAX_ITEMS,
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "address": _TOKEN_OR_STRING,
+                            "type": {"type": "string", "enum": ["hex", *VALUE_TYPES.keys()]},
+                            "value": _NUMBER_OR_STRING,
+                            "expected_before": {
+                                **_NUMBER_OR_STRING,
+                                "description": "Guard: write only if the current value (same format as value) matches",
+                            },
+                        },
+                        "required": ["address", "type", "value"],
+                        "additionalProperties": False,
+                    },
+                },
+            },
+            "required": ["items"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "find_pattern",
+        "description": f"Find byte pattern occurrences in process memory (read-only; max {PATTERN_MAX_BYTES} bytes). pattern is hex with optional spaces/0x and ?? wildcard for one byte (must contain a fixed byte); defaults to writable maps and returns up to limit addresses (capped early, truncated=true).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "process": _PROCESS_SCHEMA,
+                "pattern": {"type": "string", "minLength": 1},
+                "scope": {"type": "string", "enum": list(SCOPES), "default": "writable"},
+                "module": {"type": "string", "minLength": 1},
+                "range_start": _TOKEN_OR_STRING,
+                "range_end": _TOKEN_OR_STRING,
+                "limit": {"type": "integer", "minimum": 1, "maximum": 200, "default": 50},
+            },
+            "required": ["pattern"],
+            "additionalProperties": False,
+        },
+    },
+    {
         "name": "freeze_start",
         "description": "Start freezing a value: first verifies the write, then a background thread rewrites the address every interval_ms (50..5000, default 200). Optional expected_before and ttl_s (auto-stop after seconds). Lives only in the MCP process; returns freeze_id for freeze_stop.",
         "inputSchema": {
@@ -185,7 +239,7 @@ TOOLS = [
     },
     {
         "name": "undo_last",
-        "description": "Undo the last write from history (write_memory / first write of freeze_start) if the process matches and current bytes equal written bytes. Returns restored value and remaining entries.",
+        "description": "Undo the last write/batch from history (write_memory, write_many, first write of freeze_start) if the process matches and current bytes equal written bytes (a batch also skips already-restored items). Returns restored value(s) and remaining entries.",
         "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
     },
     {
@@ -344,6 +398,48 @@ def _push_undo(pid: int, process_name: str, title_id: str, address: int,
         })
         while len(_UNDO_STACK) > _UNDO_LIMIT:
             _UNDO_STACK.pop(0)
+
+
+def _push_undo_batch(pid: int, process_name: str, title_id: str, items: list[dict[str, Any]]) -> None:
+    if not items:
+        return
+    entry_items = [
+        {
+            "address": item["address"],
+            "type": item["type"],
+            "old_bytes": item["old_bytes"],
+            "new_bytes": item["new_bytes"],
+        }
+        for item in items
+    ]
+    with _UNDO_LOCK:
+        _UNDO_STACK.append({
+            "pid": pid,
+            "process_name": process_name,
+            "title_id": title_id,
+            "items": entry_items,
+            "time": time.strftime("%H:%M:%S"),
+        })
+        while len(_UNDO_STACK) > _UNDO_LIMIT:
+            _UNDO_STACK.pop(0)
+
+
+def _freeze_thread_alive(state: "_FreezeState") -> bool:
+    return state.thread is not None and state.thread.is_alive()
+
+
+def _active_freeze_overlap(pid: int, address: int, length: int) -> str | None:
+    end = address + length
+    with _FREEZE_LOCK:
+        for state in _FREEZES.values():
+            if (
+                _freeze_thread_alive(state)
+                and state.pid == pid
+                and state.address < end
+                and address < state.address + len(state.payload)
+            ):
+                return state.freeze_id
+    return None
 
 
 class _FreezeState:
@@ -509,13 +605,17 @@ def _session():
         _MAIN_LOCK.release()
 
 
-def _ensure_writable(client: Ps4DebugClient, pid: int, address: int, length: int) -> None:
-    for entry in client.maps(pid):
+def _ensure_writable_in(maps: list[MemoryMap], pid: int, address: int, length: int) -> None:
+    for entry in maps:
         if entry.writable and entry.start <= address and address + length <= entry.end:
             return
     raise ToolInputError(
         f"address {address:#x}..{address + length:#x} is not inside a writable map of process {pid}"
     )
+
+
+def _ensure_writable(client: Ps4DebugClient, pid: int, address: int, length: int) -> None:
+    _ensure_writable_in(client.maps(pid), pid, address, length)
 
 
 def _require_args(args: dict[str, Any], *, optional: set[str] = frozenset(), required: set[str] = frozenset()) -> None:
@@ -848,6 +948,53 @@ def _tool_read_many(args: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _tool_find_pattern(args: dict[str, Any]) -> dict[str, Any]:
+    _require_args(
+        args,
+        optional={"process", "scope", "module", "range_start", "range_end", "limit"},
+        required={"pattern"},
+    )
+    process = _process_arg(args)
+    try:
+        pattern, mask = parse_pattern(args["pattern"])
+    except ValueError as error:
+        raise ToolInputError(str(error)) from error
+    scope = _enum(args, "scope", SCOPES, default="writable")
+    module = _string(args, "module", optional=True)
+    range_start = _address_arg(args, "range_start", optional=True)
+    range_end = _address_arg(args, "range_end", optional=True)
+    limit = _integer(args, "limit", 50, minimum=1, maximum=200)
+    with _session() as client:
+        info = _resolve_process(client, process)
+        selected = resolve_maps(
+            client.maps(info.pid), scope=scope, module=module,
+            range_start=range_start, range_end=range_end,
+        )
+        outcome = find_pattern(
+            client, info.pid, pattern, mask, selected, limit=limit,
+            process_name=info.name, title_id=info.title_id,
+        )
+    normalized = " ".join(
+        "??" if mask is not None and not mask[index] else f"{byte:02x}"
+        for index, byte in enumerate(pattern)
+    )
+    return {
+        "process": {"pid": info.pid, "name": info.name, "title_id": info.title_id},
+        "pattern_hex": normalized,
+        "length": len(pattern),
+        "limit": limit,
+        "truncated": outcome.truncated,
+        "items": [
+            {"address": f"{address:#x}", "map": map_name}
+            for address, map_name in outcome.hits
+        ],
+        "bytes_scanned": outcome.bytes_scanned,
+        "skipped_bytes": outcome.skipped_bytes,
+        "maps_scanned": outcome.maps_scanned,
+        "elapsed_s": outcome.elapsed_s,
+    }
+
+
 def _parse_write_payload(type_name: str, raw_value: Any) -> bytes:
     if type_name == "hex":
         if not isinstance(raw_value, str):
@@ -944,6 +1091,181 @@ def _tool_write_memory(args: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _write_many_result(type_name: str, address: int, payload: bytes, before: bytes | None,
+                       after: bytes | None, status: str, error: str | None = None) -> dict[str, Any]:
+    result: dict[str, Any] = {
+        "address": f"{address:#x}",
+        "type": type_name,
+        "length": len(payload),
+        "written_hex": payload.hex(),
+        "before": _decode_bytes(type_name, before),
+        "after": _decode_bytes(type_name, after),
+        "verified": status == "verified",
+        "status": status,
+    }
+    if error is not None:
+        result["error"] = error
+    return result
+
+
+def _tool_write_many(args: dict[str, Any]) -> dict[str, Any]:
+    _require_args(args, optional={"process"}, required={"items"})
+    process = _process_arg(args)
+    items = args["items"]
+    if not isinstance(items, list) or not items:
+        raise ToolInputError("items must be a non-empty list")
+    if len(items) > _WRITE_MANY_MAX_ITEMS:
+        raise ToolInputError(f"items can have at most {_WRITE_MANY_MAX_ITEMS} entries")
+    parsed: list[tuple[int, str, bytes, bytes | None]] = []
+    total = 0
+    ranges: list[tuple[int, int, int]] = []
+    for index, item in enumerate(items):
+        if not isinstance(item, dict):
+            raise ToolInputError(f"items[{index}] must be an object")
+        unknown = set(item) - {"address", "type", "value", "expected_before"}
+        if unknown:
+            raise ToolInputError(f"unexpected field in items[{index}]: {sorted(unknown)[0]}")
+        for field in ("address", "type", "value"):
+            if field not in item:
+                raise ToolInputError(f"missing required field: items[{index}].{field}")
+        try:
+            address = parse_address(item["address"], f"items[{index}].address")
+        except ValueError as error:
+            raise ToolInputError(str(error)) from error
+        type_name = item["type"]
+        if not isinstance(type_name, str) or type_name not in ("hex", *VALUE_TYPES.keys()):
+            raise ToolInputError(f"items[{index}].type is invalid")
+        try:
+            payload = _parse_write_payload(type_name, item["value"])
+        except ToolInputError as error:
+            raise ToolInputError(f"items[{index}].value: {error}") from error
+        expected = None
+        if "expected_before" in item:
+            try:
+                expected = _parse_write_payload(type_name, item["expected_before"])
+            except ToolInputError as error:
+                raise ToolInputError(f"items[{index}].expected_before: {error}") from error
+        total += len(payload)
+        if total > _WRITE_MANY_MAX_TOTAL_BYTES:
+            raise ToolInputError(f"total write size > {_WRITE_MANY_MAX_TOTAL_BYTES} B")
+        parsed.append((address, type_name, payload, expected))
+        ranges.append((address, address + len(payload), index))
+    ranges.sort()
+    active_end = -1
+    active_index = -1
+    for start, end, index in ranges:
+        if start < active_end:
+            raise ToolInputError(
+                f"items[{index}] overlaps items[{active_index}] at {start:#x}..{end:#x}"
+            )
+        if end > active_end:
+            active_end = end
+            active_index = index
+    with _session() as client:
+        info = _resolve_process(client, process)
+        for index, (address, _type_name, payload, _expected) in enumerate(parsed):
+            freeze_id = _active_freeze_overlap(info.pid, address, len(payload))
+            if freeze_id is not None:
+                raise ToolInputError(
+                    f"items[{index}] at {address:#x} overlaps an active freeze ({freeze_id}); "
+                    "call freeze_stop first"
+                )
+        maps = client.maps(info.pid)
+        for address, _type_name, payload, _expected in parsed:
+            _ensure_writable_in(maps, info.pid, address, len(payload))
+        for index, (address, type_name, payload, expected) in enumerate(parsed):
+            before = client.read(info.pid, address, len(payload))
+            if len(before) != len(payload):
+                raise ScanError(f"failed to read items[{index}] at {address:#x} before write")
+            if expected is not None and not _expected_matches(type_name, before, expected):
+                raise ToolInputError(
+                    f"expected_before mismatch: items[{index}] ({address:#x}) current value is "
+                    f"{_decode_bytes(type_name, before)}"
+                )
+        results: list[dict[str, Any]] = []
+        undo_items: list[dict[str, Any]] = []
+        stopped = False
+        for index, (address, type_name, payload, expected) in enumerate(parsed):
+            try:
+                latest = client.read(info.pid, address, len(payload))
+            except Ps4DebugUnavailable:
+                if undo_items:
+                    _push_undo_batch(info.pid, info.name, info.title_id, undo_items)
+                raise
+            except Ps4DebugError:
+                if undo_items:
+                    _push_undo_batch(info.pid, info.name, info.title_id, undo_items)
+                raise
+            if len(latest) != len(payload):
+                if undo_items:
+                    _push_undo_batch(info.pid, info.name, info.title_id, undo_items)
+                raise ScanError(f"failed to read items[{index}] at {address:#x} before write")
+            if expected is not None and not _expected_matches(type_name, latest, expected):
+                if undo_items:
+                    _push_undo_batch(info.pid, info.name, info.title_id, undo_items)
+                raise ToolInputError(
+                    f"expected_before mismatch: items[{index}] ({address:#x}) current value is "
+                    f"{_decode_bytes(type_name, latest)}"
+                )
+            before = latest
+            undo_item = {
+                "address": address,
+                "type": type_name,
+                "old_bytes": before,
+                "new_bytes": payload,
+            }
+            try:
+                client.write(info.pid, address, payload)
+            except Ps4DebugUnavailable:
+                undo_items.append(undo_item)
+                _push_undo_batch(info.pid, info.name, info.title_id, undo_items)
+                raise
+            except Ps4DebugError:
+                if undo_items:
+                    _push_undo_batch(info.pid, info.name, info.title_id, undo_items)
+                raise
+            try:
+                after = client.read(info.pid, address, len(payload))
+            except Ps4DebugUnavailable:
+                undo_items.append(undo_item)
+                _push_undo_batch(info.pid, info.name, info.title_id, undo_items)
+                raise
+            except Ps4DebugError as error:
+                undo_items.append(undo_item)
+                results.append(_write_many_result(
+                    type_name, address, payload, before, None,
+                    "readback_error", error=str(error),
+                ))
+                stopped = True
+                break
+            verified = after == payload
+            if verified:
+                _record_metric("writes")
+                results.append(_write_many_result(type_name, address, payload, before, after, "verified"))
+                undo_items.append(undo_item)
+            else:
+                results.append(_write_many_result(type_name, address, payload, before, after, "mismatch"))
+                undo_items.append(undo_item)
+                stopped = True
+                break
+        if undo_items:
+            _push_undo_batch(info.pid, info.name, info.title_id, undo_items)
+        if stopped:
+            for address, type_name, payload, _expected in parsed[len(results):]:
+                results.append(_write_many_result(
+                    type_name, address, payload, None, None, "skipped",
+                ))
+    return {
+        "process": {"pid": info.pid, "name": info.name, "title_id": info.title_id},
+        "count": len(parsed),
+        "attempted": sum(1 for item in results if item["status"] != "skipped"),
+        "total_bytes": total,
+        "all_verified": len(results) == len(parsed) and all(item["verified"] for item in results),
+        "stopped": stopped,
+        "items": results,
+    }
+
+
 def _freeze_worker(state: _FreezeState) -> None:
     """Keep one persistent ps4debug connection open for the whole freeze.
 
@@ -1035,10 +1357,7 @@ def _tool_freeze_start(args: dict[str, Any]) -> dict[str, Any]:
     if ttl_s == 0:
         ttl_s = None
     with _FREEZE_LOCK:
-        active = sum(
-            1 for item in _FREEZES.values()
-            if item.thread is not None and item.thread.is_alive() and not item.stop_event.is_set()
-        )
+        active = sum(1 for item in _FREEZES.values() if _freeze_thread_alive(item))
         if active >= 4:
             raise ToolInputError(
                 "active freeze limit is 4 (each holds a ps4debug connection); stop one with freeze_stop"
@@ -1113,11 +1432,7 @@ def _tool_freeze_list(args: dict[str, Any]) -> dict[str, Any]:
         items = []
         active = 0
         for state in _FREEZES.values():
-            running = (
-                state.thread is not None
-                and state.thread.is_alive()
-                and not state.stop_event.is_set()
-            )
+            running = _freeze_thread_alive(state)
             if running:
                 active += 1
             now = time.time()
@@ -1148,20 +1463,23 @@ def _tool_freeze_stop(args: dict[str, Any]) -> dict[str, Any]:
     _require_args(args, required={"freeze_id"})
     freeze_id = _string(args, "freeze_id")
     with _FREEZE_LOCK:
-        state = _FREEZES.pop(freeze_id, None)
-    if state is None:
-        raise ToolInputError("unknown freeze_id")
-    with _FREEZE_LOCK:
+        state = _FREEZES.get(freeze_id)
+        if state is None:
+            raise ToolInputError("unknown freeze_id")
         if state.stop_reason is None:
             state.stop_reason = "stopped"
-    state.stop_event.set()
-    if state.thread is not None:
-        state.thread.join(timeout=2.0)
+        state.stop_event.set()
+        thread = state.thread
+    if thread is not None:
+        thread.join(timeout=2.0)
+    stopped = thread is None or not thread.is_alive()
     with _FREEZE_LOCK:
+        if stopped:
+            _FREEZES.pop(freeze_id, None)
         return {
             "ok": True,
             "freeze_id": freeze_id,
-            "stopped": state.thread is None or not state.thread.is_alive(),
+            "stopped": stopped,
             "stop_reason": state.stop_reason,
             "writes": state.writes,
             "errors": state.errors,
@@ -1175,11 +1493,16 @@ def _tool_undo_last(args: dict[str, Any]) -> dict[str, Any]:
         if not _UNDO_STACK:
             raise ToolInputError("no writes to undo")
         entry = _UNDO_STACK[-1]
-    with _FREEZE_LOCK:
-        for state in _FREEZES.values():
-            running = state.thread is not None and state.thread.is_alive() and not state.stop_event.is_set()
-            if running and state.pid == entry["pid"] and state.address == entry["address"]:
+    batch_items = entry.get("items")
+    check_targets = batch_items if batch_items is not None else [entry]
+    for target in check_targets:
+        freeze_id = _active_freeze_overlap(entry["pid"], target["address"], len(target["new_bytes"]))
+        if freeze_id is not None:
+            if batch_items is None:
                 raise ToolInputError("a freeze is active at this address; call freeze_stop first")
+            raise ToolInputError(
+                f"a freeze is active at {target['address']:#x} ({freeze_id}); call freeze_stop first"
+            )
     with _session() as client:
         try:
             info = client.process_info(entry["pid"])
@@ -1189,28 +1512,83 @@ def _tool_undo_last(args: dict[str, Any]) -> dict[str, Any]:
             raise ToolInputError(f"process PID {entry['pid']} does not exist: {error}") from error
         if info.name != entry["process_name"] or (entry["title_id"] and info.title_id != entry["title_id"]):
             raise ToolInputError("process changed identity; not undoing write")
-        _ensure_writable(client, info.pid, entry["address"], len(entry["new_bytes"]))
-        current = client.read(info.pid, entry["address"], len(entry["new_bytes"]))
-        if current != entry["new_bytes"]:
-            raise ToolInputError(
-                f"current value differs from the written value ({_decode_bytes(entry['type'], current)}); not undoing"
-            )
-        client.write(info.pid, entry["address"], entry["old_bytes"])
-        after = client.read(info.pid, entry["address"], len(entry["old_bytes"]))
-    if after != entry["old_bytes"]:
-        raise ScanError("undo_last: readback verification after undo failed")
+        if batch_items is None:
+            _ensure_writable(client, info.pid, entry["address"], len(entry["new_bytes"]))
+            current = client.read(info.pid, entry["address"], len(entry["new_bytes"]))
+            if current != entry["new_bytes"]:
+                raise ToolInputError(
+                    f"current value differs from the written value ({_decode_bytes(entry['type'], current)}); not undoing"
+                )
+            client.write(info.pid, entry["address"], entry["old_bytes"])
+            after = client.read(info.pid, entry["address"], len(entry["old_bytes"]))
+            if after != entry["old_bytes"]:
+                raise ScanError("undo_last: readback verification after undo failed")
+            processed_items = None
+        else:
+            maps = client.maps(info.pid)
+            for item in batch_items:
+                _ensure_writable_in(maps, info.pid, item["address"], len(item["new_bytes"]))
+            currents = [
+                client.read(info.pid, item["address"], len(item["new_bytes"]))
+                for item in batch_items
+            ]
+            statuses: list[str] = []
+            for item, current in zip(batch_items, currents):
+                if current == item["old_bytes"]:
+                    statuses.append("already_restored")
+                elif current == item["new_bytes"]:
+                    statuses.append("restored")
+                else:
+                    raise ToolInputError(
+                        f"current value at {item['address']:#x} differs from written and original value "
+                        f"({_decode_bytes(item['type'], current)}); not undoing"
+                    )
+            for index, item in enumerate(batch_items):
+                current_now = client.read(info.pid, item["address"], len(item["new_bytes"]))
+                if current_now == item["old_bytes"]:
+                    statuses[index] = "already_restored"
+                    continue
+                if current_now != item["new_bytes"]:
+                    raise ToolInputError(
+                        f"current value at {item['address']:#x} differs from written and original value "
+                        f"({_decode_bytes(item['type'], current_now)}); not undoing"
+                    )
+                client.write(info.pid, item["address"], item["old_bytes"])
+                after = client.read(info.pid, item["address"], len(item["old_bytes"]))
+                if after != item["old_bytes"]:
+                    raise ScanError("undo_last: readback verification after undo failed")
+                statuses[index] = "restored"
+                _record_metric("undo_restores")
+            processed_items = [
+                {
+                    "address": f"{item['address']:#x}",
+                    "type": item["type"],
+                    "status": status,
+                    "restored": _decode_bytes(item["type"], item["old_bytes"]),
+                    "restored_hex": item["old_bytes"].hex(),
+                }
+                for item, status in zip(batch_items, statuses)
+            ]
     with _UNDO_LOCK:
         if _UNDO_STACK and _UNDO_STACK[-1] is entry:
             _UNDO_STACK.pop()
         remaining = len(_UNDO_STACK)
-    _record_metric("undo_restores")
+    if batch_items is None:
+        _record_metric("undo_restores")
+        return {
+            "ok": True,
+            "process": {"pid": info.pid, "name": info.name, "title_id": info.title_id},
+            "address": f"{entry['address']:#x}",
+            "type": entry["type"],
+            "restored": _decode_bytes(entry["type"], entry["old_bytes"]),
+            "restored_hex": entry["old_bytes"].hex(),
+            "remaining": remaining,
+        }
     return {
         "ok": True,
         "process": {"pid": info.pid, "name": info.name, "title_id": info.title_id},
-        "address": f"{entry['address']:#x}",
-        "type": entry["type"],
-        "restored": _decode_bytes(entry["type"], entry["old_bytes"]),
-        "restored_hex": entry["old_bytes"].hex(),
+        "batch": True,
+        "items": processed_items,
         "remaining": remaining,
     }
 
@@ -1226,10 +1604,7 @@ def _tool_diagnostics(args: dict[str, Any]) -> dict[str, Any]:
         failures = _BREAKER_FAILURES
         open_until = _BREAKER_OPEN_UNTIL
     with _FREEZE_LOCK:
-        active_freezes = sum(
-            1 for item in _FREEZES.values()
-            if item.thread is not None and item.thread.is_alive() and not item.stop_event.is_set()
-        )
+        active_freezes = sum(1 for item in _FREEZES.values() if _freeze_thread_alive(item))
         tracked_freezes = len(_FREEZES)
     with _UNDO_LOCK:
         undo_entries = len(_UNDO_STACK)
@@ -1257,6 +1632,9 @@ def _tool_diagnostics(args: dict[str, Any]) -> dict[str, Any]:
             "rate_window_s": rate_window,
             "read_many_max_items": _READ_MANY_MAX_ITEMS,
             "read_many_max_total_bytes": _READ_MANY_MAX_TOTAL_BYTES,
+            "write_many_max_items": _WRITE_MANY_MAX_ITEMS,
+            "write_many_max_total_bytes": _WRITE_MANY_MAX_TOTAL_BYTES,
+            "pattern_max_bytes": PATTERN_MAX_BYTES,
             "undo_limit": _UNDO_LIMIT,
         },
         "metrics": metrics,
@@ -1414,6 +1792,10 @@ def _call_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
         return _tool_read_many(args)
     if name == "write_memory":
         return _tool_write_memory(args)
+    if name == "write_many":
+        return _tool_write_many(args)
+    if name == "find_pattern":
+        return _tool_find_pattern(args)
     if name == "undo_last":
         return _tool_undo_last(args)
     if name == "diagnostics":
@@ -1465,12 +1847,14 @@ def handle_request(message: dict[str, Any]) -> dict[str, Any] | None:
                 "serverInfo": {"name": SERVER_NAME, "version": SERVER_VERSION},
                 "instructions": (
                     "ps4mem reads and scans PS4 memory through ps4debug (port 744) and allows explicit "
-                    "writes through write_memory. Start with status; if ok=false, check that the PS4 "
-                    "is powered on and the ps4debug payload is loaded. Do not test port 9090. To find HP: "
-                    "scan_start (known value), then scan_filter compare=decreased after taking damage, "
-                    "then scan_results/read_memory; write with write_memory and keep a value alive with "
-                    "freeze_start/freeze_stop/freeze_list (background thread in the MCP process, max 4 "
-                    "active, optional ttl_s); monitor with diagnostics and read multiple addresses with read_many."
+                    "writes through write_memory and write_many (one batch undo entry). Start with status; "
+                    "if ok=false, check that the PS4 is powered on and the ps4debug payload is loaded. "
+                    "Do not test port 9090. To find HP: scan_start (known value), then scan_filter "
+                    "compare=decreased after taking damage, then scan_results/read_memory; use "
+                    "find_pattern for byte patterns with ?? wildcards; write with write_memory/write_many "
+                    "and keep a value alive with freeze_start/freeze_stop/freeze_list (background thread "
+                    "in the MCP process, max 4 active, optional ttl_s); monitor with diagnostics and read "
+                    "multiple addresses with read_many."
                 ),
             },
         }

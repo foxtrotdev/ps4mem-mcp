@@ -11,10 +11,13 @@ from ps4mem_mcp.protocol import (
     Ps4DebugUnavailable,
 )
 from ps4mem_mcp.scanner import (
+    PATTERN_MAX_BYTES,
     ProcessChangedError,
     ScanError,
+    find_pattern,
     format_value,
     parse_address,
+    parse_pattern,
     parse_typed_value,
     resolve_maps,
     scan_filter,
@@ -277,6 +280,83 @@ class ScannerFilterTests(unittest.TestCase):
             fake.infos[1] = ProcessInfo(1, "eboot.bin", title_id="CUSA00001")
             with self.assertRaises(ProcessChangedError):
                 scan_filter(client, state, "decreased", None, None)
+
+    def test_parse_pattern_hex_and_wildcards(self):
+        pattern, mask = parse_pattern("de ad be ef")
+        self.assertEqual(pattern, bytes.fromhex("deadbeef"))
+        self.assertIsNone(mask)
+        pattern, mask = parse_pattern("0xde ?? 0b")
+        self.assertEqual(pattern, bytes([0xDE, 0x00, 0x0B]))
+        self.assertEqual(mask, bytes([0xFF, 0x00, 0xFF]))
+        pattern, mask = parse_pattern("de??0b")
+        self.assertEqual(pattern, bytes([0xDE, 0x00, 0x0B]))
+        self.assertEqual(mask, bytes([0xFF, 0x00, 0xFF]))
+        for bad in ("", "?? ??", "abc", "zz", "aa " * (PATTERN_MAX_BYTES + 1)):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    parse_pattern(bad)
+
+    def test_find_pattern_overlaps_limit_and_wildcard(self):
+        data = bytearray(0x1000)
+        data[0x100:0x103] = b"\xaa\xaa\xaa"
+        data[0x200:0x204] = b"\xde\x00\x0b\x11"
+        maps = [region_map(0x10000, len(data))]
+        with FakePs4Debug(maps=maps, regions=[(0x10000, data)]) as fake:
+            client = self.make_client(fake)
+            pattern, mask = parse_pattern("aa aa")
+            limited = find_pattern(client, 1, pattern, mask, maps, limit=1)
+            self.assertEqual(limited.hits, [(0x10100, "[heap]")])
+            self.assertTrue(limited.truncated)
+            both = find_pattern(client, 1, pattern, mask, maps, limit=2)
+            self.assertEqual(both.hits, [(0x10100, "[heap]"), (0x10101, "[heap]")])
+            self.assertFalse(both.truncated)
+            self.assertEqual(both.bytes_scanned, len(data))
+            self.assertEqual(both.skipped_bytes, 0)
+            self.assertEqual(both.maps_scanned, 1)
+            pattern, mask = parse_pattern("de ?? 0b")
+            wildcard = find_pattern(client, 1, pattern, mask, maps, limit=10)
+            self.assertEqual(wildcard.hits, [(0x10200, "[heap]")])
+            self.assertFalse(wildcard.truncated)
+
+    def test_find_pattern_chunk_boundary_and_tail_reset(self):
+        size = MAX_READ_CHUNK + 0x100
+        data = bytearray(size)
+        pattern = b"\x11\x22\x33\x44"
+        offset = MAX_READ_CHUNK - 2
+        data[offset:offset + len(pattern)] = pattern
+        maps = [region_map(0x100000, size, name="[big]")]
+        with FakePs4Debug(maps=maps, regions=[(0x100000, data)]) as fake:
+            client = self.make_client(fake)
+            outcome = find_pattern(client, 1, pattern, None, maps, limit=10)
+        self.assertEqual(outcome.hits, [(0x100000 + offset, "[big]")])
+        self.assertEqual(outcome.bytes_scanned, size)
+        self.assertFalse(outcome.truncated)
+
+        size = 3 * MAX_READ_CHUNK
+        data = bytearray(size)
+        data[MAX_READ_CHUNK - 1:MAX_READ_CHUNK + 2] = b"\xaa\xbb\xcc"
+        maps = [region_map(0x200000, size)]
+        with FakePs4Debug(maps=maps, regions=[(0x200000, data)]) as fake:
+            client = self.make_client(fake)
+            fake.fail_read_addrs.add(0x200000 + MAX_READ_CHUNK)
+            outcome = find_pattern(client, 1, b"\xaa\xbb\xcc", None, maps, limit=10)
+        self.assertEqual(outcome.hits, [])
+        self.assertEqual(outcome.skipped_bytes, MAX_READ_CHUNK)
+        self.assertEqual(outcome.bytes_scanned, 2 * MAX_READ_CHUNK)
+
+        first = bytearray(0x100)
+        second = bytearray(0x100)
+        first[0xFE:0x100] = b"\xaa\xbb"
+        second[0:2] = b"\xcc\xdd"
+        maps = [region_map(0x300000, 0x100), region_map(0x400000, 0x100)]
+        with FakePs4Debug(
+            maps=maps, regions=[(0x300000, first), (0x400000, second)]
+        ) as fake:
+            client = self.make_client(fake)
+            outcome = find_pattern(client, 1, b"\xaa\xbb\xcc", None, maps, limit=10)
+        self.assertEqual(outcome.hits, [])
+        self.assertEqual(outcome.bytes_scanned, 0x200)
+        self.assertEqual(outcome.maps_scanned, 2)
 
 
 if __name__ == "__main__":

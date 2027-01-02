@@ -49,6 +49,24 @@ Plan: `docs/superpowers/plans/2026-12-29-ps4mem-mcp.md`
   (a new run/restart may change it); read via `read_memory type=float`.
 - [x] Git: ordered history `0.2.0` → `0.3.0` → `0.4.0` → `0.5.0` on `main` (2026-12-30)
 
+## 0.6.0 — 2027-01-02
+
+- [x] Advisor plan review (Codex `gpt-6.3-astra`, dispatch `ctx_3ad25806b1aa`,
+  `PASS_Z_UWAGAMI`): stop `write_many` at first error/mismatch without rollback, keep
+  confirmed/uncertain items in one undo group, propagate `Unavailable`, make grouped undo
+  resumable (skip old, restore new, block foreign), reject active-freeze range overlap,
+  keep float tolerance, test ACK loss/Nth read failure, pattern overlaps/limits/tail reset.
+- [x] Implemented `write_many` + grouped resumable `undo_last` + `find_pattern`
+  (17 tools), extended `FakePs4Debug` hooks, updated README/CHANGELOG/pyproject/version.
+- [x] Final review findings fixed: freeze entry retained while worker thread alive
+  (`stopped: false` blocks overlap until worker exits), latest pre-write bytes read for every
+  `write_many` item (used as undo `old_bytes` and result `before`, plus `expected_before`
+  recheck), per-item undo current-bytes recheck (including initially already-restored
+  items), per-restore `undo_restores` metric so partial undo failures resume without
+  undercounting, direct write-error test, README test count/contract/freeze wording
+  clarified.
+- [x] `/usr/bin/python3 -m unittest discover -s tests -v` → 57 tests OK (exit code 0).
+
 ## Lessons from live verification
 
 - `ps4debug v1.1.19` did not release the client slot after closing just the socket; `close()` in

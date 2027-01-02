@@ -4,8 +4,8 @@ Local MCP server (stdio), e.g. for OpenCode. It connects to a jailbroken PS4 via
 `ps4debug` (port 744) and lets you:
 
 - read process maps and memory,
-- scan numeric values (`exact` → `decreased`, etc.),
-- explicitly write values via `write_memory` (with before/after reads and verification),
+- scan numeric values (`exact` → `decreased`, etc.) and byte patterns (`find_pattern`),
+- explicitly write values via `write_memory` / `write_many` (with before/after reads, verification and batch undo),
 - freeze values for the lifetime of the MCP process (`freeze_start`/`freeze_stop`).
 
 The server was built with Vampire Survivors in mind; the tools work on PS4
@@ -101,7 +101,7 @@ directory or fix the shebang.
    the loaded payload and port `744`. Do not test port `9090` with an empty connection.
 3. `processes` shows processes, and `maps` — the memory maps of the selected process.
 
-## Tools (15)
+## Tools (17)
 
 Addresses in JSON are `"0x..."` strings. In results, `u64`/`i64` are decimal strings
 (without precision loss), and the remaining types are numbers. Exception: `NaN`/`Inf` for
@@ -126,6 +126,7 @@ the results.
 | `maps` | Process maps: `process?`, `scope` = `writable`/`readable`/`all`, `module?`, `limit?` ≤ 500 (default 100). Default scope is `writable`. |
 | `read_memory` | Read `address`, `length` 1..65536 B (default 16; minimum is the selected type's size), `type` = `hex`/`u8`..`i64`/`float`/`double`. For `hex`, the preview is max 256 B (`truncated`). |
 | `read_many` | Read many addresses on one connection: `items` (max 64), each `{address, length?, type?}`, total max 65 536 B. Replaces a loop of `read_memory`. |
+| `find_pattern` | One-shot read-only byte pattern search (max 256 B). `pattern` is hex with optional spaces/`0x` and `??` wildcard for one byte (must contain a fixed byte). Optional `process`, `scope` (default `writable`), `module`, `range_start`, `range_end`, `limit` 1..200 (default 50). Returns matching `{address, map}` items, `truncated` (when more than `limit` hits exist), `bytes_scanned`, `skipped_bytes`, `maps_scanned`, `elapsed_s`. |
 | `scan_start` | First scan. Required: `value_type`, `compare` ∈ `exact`/`bigger_than`/`smaller_than`/`between` and `value` (for `between` also `extra`). Optional: `process`, `scope`, `module`, `range_start`, `range_end`, `aligned` (default `true`). Returns `scan_id`, candidate count, `bytes_scanned`, `skipped_bytes`, `elapsed_s` and a sample of 20 results. |
 | `scan_filter` | Candidate filter. Required: `scan_id`, `compare` ∈ `exact`/`bigger_than`/`smaller_than`/`between`/`increased`/`decreased`/`changed`/`unchanged`/`increased_by`/`decreased_by` (and `value`/`extra` depending on the comparison). Checks the same PID/`title_id`; an error leaves the previous state, and a process change invalidates the scan. |
 | `scan_results` | Page of results (`scan_id`, `offset?`, `limit?` ≤ 200) without connecting to the console. |
@@ -136,9 +137,10 @@ the results.
 | Tool | Description |
 |---|---|
 | `write_memory` | Write `address`, `type`, `value` (max 4096 B): integer types accept a number or string, `float`/`double` a number, `hex` — a hex string. Reads `before`/`after` and returns `verified` (whether the read after the write matches). Optional `expected_before` aborts the write when the current value does not match. Requires a `writable` map; it checks the map and returns an error if the address is not writable (`maps` shows writable maps by default). |
-| `undo_last` | Reverts the last write from history (max 50) if the process matches, the map is `writable`, there is no active freeze on the address and the current bytes equal the written ones. Only writes with `verified: true` and a read `before` go into history. |
+| `write_many` | Write multiple items on one connection: `items` 1..64, each `{address, type, value, expected_before?}` (same types/limits as `write_memory`, total max 65 536 B). Overlapping ranges and active-freeze ranges are rejected. Preflight checks all writable maps and all `expected_before` guards before any write. Immediately before each write the current bytes are re-read (and that item's `expected_before` guard rechecked), and those latest bytes become the result `before` and the undo `old_bytes`. Writes are applied sequentially with immediate readback. A readback mismatch/read error stops the batch and marks the current/unattempted items `status: "mismatch"`/`"readback_error"`/`"skipped"`; validation, transport or write errors return `isError` (the confirmed prefix is still recorded in one batch undo entry). Confirmed/uncertain writes share one batch undo entry. Returns per-item `before`/`after`/`verified`/`status`, `attempted`, `all_verified`, `stopped`. |
+| `undo_last` | Reverts the last write or the last `write_many` batch from history (max 50 entries) if the process matches, the map is `writable`, no active freeze overlaps the target range and the current bytes equal the written ones. A batch `undo_last` stops on foreign values and rechecks every item (including already-restored ones) immediately before restoring it, skips items still at their original value and can be resumed after a partial restore failure; returns `batch: true`, per-item statuses and `remaining`. |
 | `freeze_start` | `address`, `type`, `value`, optionally `process`, `expected_before`, `interval_ms` 50..5000 (default 200) and `ttl_s` (optional auto-stop after seconds; omit to run without a limit). Verifies the first write and starts a thread overwriting the value on one persistent connection; returns `freeze_id`. Limit 4 active freezes (each occupies a ps4debug slot). |
-| `freeze_stop` | `freeze_id` — stops the thread and returns `stopped`, `stop_reason`, `writes`, `errors`, `last_error`. |
+| `freeze_stop` | `freeze_id` — requests stop and returns `stopped`, `stop_reason`, `writes`, `errors`, `last_error`. If `stopped: false` (worker still busy, e.g. blocked on a write), the entry stays tracked and keeps blocking overlapping `write_many`/`undo_last` ranges while the worker thread is alive; that block ends as soon as the thread exits, even without another `freeze_stop` (a later `freeze_stop` removes the entry). |
 | `freeze_list` | List of freezes in the MCP process (`active`, `items` with `running`, `ttl_s`, `remaining_s`, `stop_reason`, `writes`, `errors`, `last_error`, `started_s`). |
 | `diagnostics` | Monitoring without connecting to the PS4: call/error counters, connection and breaker state, tool limits, active freezes, undo entry count and recent errors. |
 
@@ -204,7 +206,8 @@ python3 -m unittest discover -s tests -v
 ```
 
 The tests use a fake TCP `ps4debug` server (`tests/fake_ps4debug.py`), do not connect
-to the console and do not require a PS4. They cover the protocol, scanner, filters, write, freeze,
-`read_many`, `undo_last`, rate limit and `diagnostics` — 40 tests in total.
+to the console and do not require a PS4. They cover the protocol, scanner, filters, write,
+`write_many`, `find_pattern`, freeze, `read_many`, `undo_last` (single and batch), rate
+limit and `diagnostics` — 57 tests in total.
 
 Changelog: [CHANGELOG.md](CHANGELOG.md).

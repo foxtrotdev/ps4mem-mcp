@@ -83,7 +83,7 @@ def make_fake(memory_size=0x2000, *, maps=None, regions=None):
 
 
 class McpServerTests(unittest.TestCase):
-    def test_initialize_and_tools_list_has_15_tools(self):
+    def test_initialize_and_tools_list_has_17_tools(self):
         with FakePs4Debug() as fake:
             mcp = McpClient(fake.port)
             self.addCleanup(mcp.close)
@@ -93,11 +93,11 @@ class McpServerTests(unittest.TestCase):
             names = {tool["name"] for tool in tools}
             self.assertEqual(names, {
                 "status", "processes", "maps", "read_memory", "read_many", "write_memory",
-                "undo_last", "diagnostics",
+                "write_many", "find_pattern", "undo_last", "diagnostics",
                 "freeze_start", "freeze_stop", "freeze_list",
                 "scan_start", "scan_filter", "scan_results", "scan_close",
             })
-            self.assertEqual(len(tools), 15)
+            self.assertEqual(len(tools), 17)
 
     def test_status_ok_and_unreachable_returns_ok_false(self):
         with make_fake() as fake:
@@ -275,6 +275,9 @@ class McpServerTests(unittest.TestCase):
             diag = payload(mcp.call("diagnostics", {}))
             self.assertEqual(diag["limits"]["freeze_max_active"], 4)
             self.assertEqual(diag["limits"]["write_max_bytes"], 4096)
+            self.assertEqual(diag["limits"]["write_many_max_items"], 64)
+            self.assertEqual(diag["limits"]["write_many_max_total_bytes"], 65536)
+            self.assertEqual(diag["limits"]["pattern_max_bytes"], 256)
             self.assertEqual(diag["limits"]["rate_limit_calls"], 120)
             self.assertGreaterEqual(diag["metrics"]["tool_calls"], 3)
             self.assertGreaterEqual(diag["metrics"]["tool_errors"], 1)
@@ -508,6 +511,388 @@ class McpServerTests(unittest.TestCase):
             stale = mcp.call("scan_results", {"scan_id": scan_id})
             self.assertTrue(stale.get("isError"))
             self.assertIn("MCP error -32602", stale["content"][0]["text"])
+
+    def test_write_many_preflight_guards_and_grouped_undo(self):
+        with make_fake() as fake:
+            fake.write(0x1100, struct.pack("<f", 120.0))
+            fake.write(0x1200, struct.pack("<f", 0.95000005))
+            mcp = McpClient(fake.port)
+            self.addCleanup(mcp.close)
+            mismatch = mcp.call("write_many", {"items": [
+                {"address": "0x1100", "type": "float", "value": 100},
+                {"address": "0x1200", "type": "float", "value": 2, "expected_before": 999},
+            ]})
+            self.assertTrue(mismatch.get("isError"))
+            self.assertIn("expected_before mismatch: items[1]", mismatch["content"][0]["text"])
+            untouched = struct.unpack("<f", fake.read_bytes(42, 0x1100, 4))[0]
+            self.assertEqual(untouched, 120.0)
+            overlap = mcp.call("write_many", {"items": [
+                {"address": "0x1100", "type": "u32", "value": 1},
+                {"address": "0x1102", "type": "u16", "value": 2},
+            ]})
+            self.assertTrue(overlap.get("isError"))
+            self.assertIn("overlaps", overlap["content"][0]["text"])
+            written = payload(mcp.call("write_many", {"items": [
+                {"address": "0x1100", "type": "float", "value": 100, "expected_before": 120},
+                # float tolerance path must match _expected_matches, not raw bytes
+                {"address": "0x1200", "type": "float", "value": 2, "expected_before": 0.95},
+            ]}))
+            self.assertTrue(written["all_verified"])
+            self.assertEqual(written["count"], 2)
+            self.assertEqual(written["attempted"], 2)
+            self.assertFalse(written["stopped"])
+            self.assertEqual([item["status"] for item in written["items"]], ["verified", "verified"])
+            self.assertEqual(written["items"][0]["before"], 120.0)
+            self.assertEqual(written["items"][0]["after"], 100.0)
+            self.assertEqual(written["items"][1]["after"], 2.0)
+            self.assertEqual(struct.unpack("<f", fake.read_bytes(42, 0x1100, 4))[0], 100.0)
+            undone = payload(mcp.call("undo_last", {}))
+            self.assertTrue(undone["batch"])
+            self.assertEqual([item["status"] for item in undone["items"]], ["restored", "restored"])
+            self.assertEqual(undone["remaining"], 0)
+            self.assertEqual(struct.unpack("<f", fake.read_bytes(42, 0x1100, 4))[0], 120.0)
+            self.assertAlmostEqual(struct.unpack("<f", fake.read_bytes(42, 0x1200, 4))[0], 0.95, places=5)
+
+    def test_write_many_limits_and_split_65_items(self):
+        with make_fake() as fake:
+            mcp = McpClient(fake.port)
+            self.addCleanup(mcp.close)
+            too_many = mcp.call("write_many", {"items": [
+                {"address": hex(0x1800 + i), "type": "u8", "value": 1} for i in range(65)
+            ]})
+            self.assertTrue(too_many.get("isError"))
+            self.assertIn("at most 64", too_many["content"][0]["text"])
+            first = payload(mcp.call("write_many", {"items": [
+                {"address": hex(0x1800 + i), "type": "u8", "value": 1} for i in range(64)
+            ]}))
+            self.assertTrue(first["all_verified"])
+            second = payload(mcp.call("write_many", {"items": [
+                {"address": "0x1840", "type": "u8", "value": 1},
+            ]}))
+            self.assertTrue(second["all_verified"])
+            undo_second = payload(mcp.call("undo_last", {}))
+            self.assertTrue(undo_second["batch"])
+            self.assertEqual(undo_second["remaining"], 1)
+            undo_first = payload(mcp.call("undo_last", {}))
+            self.assertTrue(undo_first["batch"])
+            self.assertEqual(undo_first["remaining"], 0)
+            self.assertEqual(fake.read_bytes(42, 0x1800, 65), bytes(65))
+
+    def test_write_many_stops_on_ack_loss_and_grouped_undo_restores_both(self):
+        with make_fake() as fake:
+            for offset, value in ((0x1100, 1.0), (0x1104, 2.0), (0x1108, 3.0)):
+                fake.write(offset, struct.pack("<f", value))
+            fake.lose_write_ack_addrs.add(0x1104)
+            mcp = McpClient(fake.port)
+            self.addCleanup(mcp.close)
+            result = mcp.call("write_many", {"items": [
+                {"address": "0x1100", "type": "float", "value": 10},
+                {"address": "0x1104", "type": "float", "value": 20},
+                {"address": "0x1108", "type": "float", "value": 30},
+            ]})
+            self.assertTrue(result.get("isError"))
+            self.assertIn("ps4mem error", result["content"][0]["text"])
+            # The second write was applied before its ACK was lost; the third was not attempted.
+            self.assertEqual(struct.unpack("<f", fake.read_bytes(42, 0x1100, 4))[0], 10.0)
+            self.assertEqual(struct.unpack("<f", fake.read_bytes(42, 0x1104, 4))[0], 20.0)
+            self.assertEqual(struct.unpack("<f", fake.read_bytes(42, 0x1108, 4))[0], 3.0)
+            fake.lose_write_ack_addrs.clear()
+            undone = payload(mcp.call("undo_last", {}))
+            self.assertTrue(undone["batch"])
+            self.assertEqual(undone["remaining"], 0)
+            self.assertEqual(struct.unpack("<f", fake.read_bytes(42, 0x1100, 4))[0], 1.0)
+            self.assertEqual(struct.unpack("<f", fake.read_bytes(42, 0x1104, 4))[0], 2.0)
+            self.assertEqual(struct.unpack("<f", fake.read_bytes(42, 0x1108, 4))[0], 3.0)
+
+    def test_write_many_readback_error_and_resumable_undo(self):
+        with make_fake() as fake:
+            fake.write(0x1100, struct.pack("<I", 1))
+            fake.write(0x1104, struct.pack("<I", 2))
+            fake._written_starts.clear()
+            fake.fail_read_addrs_after_write.add(0x1104)
+            mcp = McpClient(fake.port)
+            self.addCleanup(mcp.close)
+            result = payload(mcp.call("write_many", {"items": [
+                {"address": "0x1100", "type": "u32", "value": 10},
+                {"address": "0x1104", "type": "u32", "value": 20},
+            ]}))
+            self.assertFalse(result["all_verified"])
+            self.assertTrue(result["stopped"])
+            self.assertEqual([item["status"] for item in result["items"]], ["verified", "readback_error"])
+            fake.fail_read_addrs_after_write.clear()
+            self.assertEqual(struct.unpack("<I", fake.read_bytes(42, 0x1100, 4))[0], 10)
+            self.assertEqual(struct.unpack("<I", fake.read_bytes(42, 0x1104, 4))[0], 20)
+            fake.fail_write_addrs.add(0x1104)
+            before_diag = payload(mcp.call("diagnostics", {}))
+            failed_undo = mcp.call("undo_last", {})
+            self.assertTrue(failed_undo.get("isError"))
+            self.assertEqual(struct.unpack("<I", fake.read_bytes(42, 0x1100, 4))[0], 1)
+            self.assertEqual(struct.unpack("<I", fake.read_bytes(42, 0x1104, 4))[0], 20)
+            failed_diag = payload(mcp.call("diagnostics", {}))
+            self.assertEqual(
+                failed_diag["metrics"]["undo_restores"] - before_diag["metrics"]["undo_restores"], 1
+            )
+            fake.fail_write_addrs.clear()
+            resumed = payload(mcp.call("undo_last", {}))
+            self.assertTrue(resumed["batch"])
+            self.assertEqual([item["status"] for item in resumed["items"]], ["already_restored", "restored"])
+            self.assertEqual(resumed["remaining"], 0)
+            self.assertEqual(struct.unpack("<I", fake.read_bytes(42, 0x1100, 4))[0], 1)
+            self.assertEqual(struct.unpack("<I", fake.read_bytes(42, 0x1104, 4))[0], 2)
+            resumed_diag = payload(mcp.call("diagnostics", {}))
+            self.assertEqual(
+                resumed_diag["metrics"]["undo_restores"] - before_diag["metrics"]["undo_restores"], 2
+            )
+
+    def test_write_many_mismatch_stops_and_foreign_value_blocks_undo(self):
+        with make_fake() as fake:
+            for offset, value in ((0x1100, 1), (0x1104, 2), (0x1108, 3)):
+                fake.write(offset, struct.pack("<I", value))
+            fake.write_override_addrs[0x1104] = struct.pack("<I", 0xDEAD)
+            mcp = McpClient(fake.port)
+            self.addCleanup(mcp.close)
+            result = payload(mcp.call("write_many", {"items": [
+                {"address": "0x1100", "type": "u32", "value": 10},
+                {"address": "0x1104", "type": "u32", "value": 20},
+                {"address": "0x1108", "type": "u32", "value": 30},
+            ]}))
+            self.assertFalse(result["all_verified"])
+            self.assertTrue(result["stopped"])
+            self.assertEqual([item["status"] for item in result["items"]], ["verified", "mismatch", "skipped"])
+            self.assertEqual(struct.unpack("<I", fake.read_bytes(42, 0x1100, 4))[0], 10)
+            self.assertEqual(struct.unpack("<I", fake.read_bytes(42, 0x1104, 4))[0], 0xDEAD)
+            self.assertEqual(struct.unpack("<I", fake.read_bytes(42, 0x1108, 4))[0], 3)
+            blocked = mcp.call("undo_last", {})
+            self.assertTrue(blocked.get("isError"))
+            self.assertIn("differs from written and original", blocked["content"][0]["text"])
+            self.assertEqual(struct.unpack("<I", fake.read_bytes(42, 0x1100, 4))[0], 10)
+            self.assertEqual(struct.unpack("<I", fake.read_bytes(42, 0x1104, 4))[0], 0xDEAD)
+
+    def test_write_many_and_undo_reject_active_freeze_overlap(self):
+        with make_fake() as fake:
+            fake.write(0x1100, struct.pack("<I", 1))
+            fake.write(0x1104, struct.pack("<I", 2))
+            mcp = McpClient(fake.port)
+            self.addCleanup(mcp.close)
+            freeze_id = payload(mcp.call("freeze_start", {
+                "address": "0x1100", "type": "u32", "value": 1, "interval_ms": 50,
+            }))["freeze_id"]
+            try:
+                blocked = mcp.call("write_many", {"items": [
+                    {"address": "0x1102", "type": "float", "value": 7.0},
+                ]})
+                self.assertTrue(blocked.get("isError"))
+                self.assertIn("overlaps an active freeze", blocked["content"][0]["text"])
+            finally:
+                mcp.call("freeze_stop", {"freeze_id": freeze_id})
+            written = payload(mcp.call("write_many", {"items": [
+                {"address": "0x1100", "type": "u32", "value": 10},
+                {"address": "0x1104", "type": "u32", "value": 20},
+            ]}))
+            self.assertTrue(written["all_verified"])
+            freeze_id = payload(mcp.call("freeze_start", {
+                "address": "0x1102", "type": "u16", "value": 0, "interval_ms": 50,
+            }))["freeze_id"]
+            try:
+                blocked_undo = mcp.call("undo_last", {})
+                self.assertTrue(blocked_undo.get("isError"))
+                self.assertIn("a freeze is active", blocked_undo["content"][0]["text"])
+            finally:
+                mcp.call("freeze_stop", {"freeze_id": freeze_id})
+            # First undo reverts the freeze_start entry (its write was a no-op here);
+            # the second undo reverts the write_many batch.
+            payload(mcp.call("undo_last", {}))
+            undone = payload(mcp.call("undo_last", {}))
+            self.assertTrue(undone["batch"])
+            self.assertEqual(struct.unpack("<I", fake.read_bytes(42, 0x1100, 4))[0], 1)
+            self.assertEqual(struct.unpack("<I", fake.read_bytes(42, 0x1104, 4))[0], 2)
+
+    def test_write_many_rechecks_expected_before_before_each_write(self):
+        with make_fake() as fake:
+            fake.write(0x1100, struct.pack("<I", 1))
+            fake.write(0x1104, struct.pack("<I", 2))
+            fake.after_write_mutations[0x1100] = {0x1104: struct.pack("<I", 0xCAFE)}
+            mcp = McpClient(fake.port)
+            self.addCleanup(mcp.close)
+            result = mcp.call("write_many", {"items": [
+                {"address": "0x1100", "type": "u32", "value": 10, "expected_before": 1},
+                {"address": "0x1104", "type": "u32", "value": 20, "expected_before": 2},
+            ]})
+            self.assertTrue(result.get("isError"))
+            self.assertIn("expected_before mismatch: items[1]", result["content"][0]["text"])
+            self.assertEqual(struct.unpack("<I", fake.read_bytes(42, 0x1100, 4))[0], 10)
+            self.assertEqual(struct.unpack("<I", fake.read_bytes(42, 0x1104, 4))[0], 0xCAFE)
+            undone = payload(mcp.call("undo_last", {}))
+            self.assertTrue(undone["batch"])
+            self.assertEqual([item["address"] for item in undone["items"]], ["0x1100"])
+            self.assertEqual(struct.unpack("<I", fake.read_bytes(42, 0x1100, 4))[0], 1)
+            self.assertEqual(struct.unpack("<I", fake.read_bytes(42, 0x1104, 4))[0], 0xCAFE)
+
+    def test_write_many_undo_restores_latest_value_read_before_write(self):
+        with make_fake() as fake:
+            fake.write(0x1100, struct.pack("<I", 1))
+            fake.write(0x1104, struct.pack("<I", 2))
+            fake.after_write_mutations[0x1100] = {0x1104: struct.pack("<I", 7)}
+            mcp = McpClient(fake.port)
+            self.addCleanup(mcp.close)
+            result = payload(mcp.call("write_many", {"items": [
+                {"address": "0x1100", "type": "u32", "value": 10},
+                {"address": "0x1104", "type": "u32", "value": 20},
+            ]}))
+            self.assertTrue(result["all_verified"])
+            self.assertEqual(result["items"][1]["before"], 7)
+            self.assertEqual(struct.unpack("<I", fake.read_bytes(42, 0x1104, 4))[0], 20)
+            fake.after_write_mutations.clear()
+            undone = payload(mcp.call("undo_last", {}))
+            self.assertTrue(undone["batch"])
+            self.assertEqual([item["status"] for item in undone["items"]], ["restored", "restored"])
+            self.assertEqual(struct.unpack("<I", fake.read_bytes(42, 0x1100, 4))[0], 1)
+            self.assertEqual(struct.unpack("<I", fake.read_bytes(42, 0x1104, 4))[0], 7)
+
+    def test_write_many_write_error_stops_and_undo_restores_prefix(self):
+        with make_fake() as fake:
+            for offset, value in ((0x1100, 1), (0x1104, 2), (0x1108, 3)):
+                fake.write(offset, struct.pack("<I", value))
+            fake.fail_write_addrs.add(0x1104)
+            mcp = McpClient(fake.port)
+            self.addCleanup(mcp.close)
+            result = mcp.call("write_many", {"items": [
+                {"address": "0x1100", "type": "u32", "value": 10},
+                {"address": "0x1104", "type": "u32", "value": 20},
+                {"address": "0x1108", "type": "u32", "value": 30},
+            ]})
+            self.assertTrue(result.get("isError"))
+            self.assertIn("ps4mem error", result["content"][0]["text"])
+            self.assertEqual(struct.unpack("<I", fake.read_bytes(42, 0x1100, 4))[0], 10)
+            self.assertEqual(struct.unpack("<I", fake.read_bytes(42, 0x1104, 4))[0], 2)
+            self.assertEqual(struct.unpack("<I", fake.read_bytes(42, 0x1108, 4))[0], 3)
+            fake.fail_write_addrs.clear()
+            undone = payload(mcp.call("undo_last", {}))
+            self.assertTrue(undone["batch"])
+            self.assertEqual([item["address"] for item in undone["items"]], ["0x1100"])
+            self.assertEqual(struct.unpack("<I", fake.read_bytes(42, 0x1100, 4))[0], 1)
+            self.assertEqual(struct.unpack("<I", fake.read_bytes(42, 0x1104, 4))[0], 2)
+            self.assertEqual(struct.unpack("<I", fake.read_bytes(42, 0x1108, 4))[0], 3)
+
+    def test_undo_batch_rechecks_current_before_each_restore(self):
+        with make_fake() as fake:
+            fake.write(0x1100, struct.pack("<I", 1))
+            fake.write(0x1104, struct.pack("<I", 2))
+            mcp = McpClient(fake.port)
+            self.addCleanup(mcp.close)
+            written = payload(mcp.call("write_many", {"items": [
+                {"address": "0x1100", "type": "u32", "value": 10},
+                {"address": "0x1104", "type": "u32", "value": 20},
+            ]}))
+            self.assertTrue(written["all_verified"])
+            fake.after_write_mutations[0x1100] = {0x1104: struct.pack("<I", 0xBEEF)}
+            blocked = mcp.call("undo_last", {})
+            self.assertTrue(blocked.get("isError"))
+            self.assertIn("differs from written and original", blocked["content"][0]["text"])
+            self.assertEqual(struct.unpack("<I", fake.read_bytes(42, 0x1100, 4))[0], 1)
+            self.assertEqual(struct.unpack("<I", fake.read_bytes(42, 0x1104, 4))[0], 0xBEEF)
+
+    def test_undo_batch_rechecks_initially_already_restored_items(self):
+        with make_fake() as fake:
+            fake.write(0x1100, struct.pack("<I", 1))
+            fake.write(0x1104, struct.pack("<I", 2))
+            mcp = McpClient(fake.port)
+            self.addCleanup(mcp.close)
+            written = payload(mcp.call("write_many", {"items": [
+                {"address": "0x1100", "type": "u32", "value": 10},
+                {"address": "0x1104", "type": "u32", "value": 20},
+            ]}))
+            self.assertTrue(written["all_verified"])
+            fake.write(0x1104, struct.pack("<I", 2))
+            fake.after_write_mutations[0x1100] = {0x1104: struct.pack("<I", 0xBEEF)}
+            blocked = mcp.call("undo_last", {})
+            self.assertTrue(blocked.get("isError"))
+            self.assertIn("differs from written and original", blocked["content"][0]["text"])
+            self.assertEqual(struct.unpack("<I", fake.read_bytes(42, 0x1100, 4))[0], 1)
+            self.assertEqual(struct.unpack("<I", fake.read_bytes(42, 0x1104, 4))[0], 0xBEEF)
+            self.assertEqual(payload(mcp.call("diagnostics", {}))["undo_entries"], 1)
+
+    def test_undo_batch_counts_only_actual_restores(self):
+        with make_fake() as fake:
+            fake.write(0x1100, struct.pack("<I", 1))
+            fake.write(0x1104, struct.pack("<I", 2))
+            mcp = McpClient(fake.port)
+            self.addCleanup(mcp.close)
+            written = payload(mcp.call("write_many", {"items": [
+                {"address": "0x1100", "type": "u32", "value": 10},
+                {"address": "0x1104", "type": "u32", "value": 20},
+            ]}))
+            self.assertTrue(written["all_verified"])
+            before_diag = payload(mcp.call("diagnostics", {}))
+            fake.after_write_mutations[0x1100] = {0x1104: struct.pack("<I", 2)}
+            undone = payload(mcp.call("undo_last", {}))
+            self.assertTrue(undone["batch"])
+            self.assertEqual([item["status"] for item in undone["items"]], ["restored", "already_restored"])
+            self.assertEqual(struct.unpack("<I", fake.read_bytes(42, 0x1100, 4))[0], 1)
+            self.assertEqual(struct.unpack("<I", fake.read_bytes(42, 0x1104, 4))[0], 2)
+            after_diag = payload(mcp.call("diagnostics", {}))
+            self.assertEqual(
+                after_diag["metrics"]["undo_restores"] - before_diag["metrics"]["undo_restores"], 1
+            )
+
+    def test_freeze_stop_keeps_entry_until_delayed_worker_exits(self):
+        with make_fake() as fake:
+            fake.write(0x1100, struct.pack("<I", 1))
+            # The client timeout must exceed the 2 s freeze_stop join timeout so the
+            # delayed worker is still blocked in client.write() when join returns.
+            mcp = McpClient(fake.port, extra_env={"PS4MEM_TIMEOUT": "5"})
+            self.addCleanup(mcp.close)
+            started = payload(mcp.call("freeze_start", {
+                "address": "0x1100", "type": "u32", "value": 5, "interval_ms": 50,
+            }))
+            freeze_id = started["freeze_id"]
+            fake.write_delay_s = 2.5
+            time.sleep(0.2)
+            stopping = payload(mcp.call("freeze_stop", {"freeze_id": freeze_id}))
+            self.assertFalse(stopping["stopped"])
+            blocked = mcp.call("write_many", {"items": [
+                {"address": "0x1100", "type": "u32", "value": 10},
+            ]})
+            self.assertTrue(blocked.get("isError"))
+            self.assertIn("overlaps an active freeze", blocked["content"][0]["text"])
+            time.sleep(0.7)
+            fake.write_delay_s = 0.0
+            stopped = payload(mcp.call("freeze_stop", {"freeze_id": freeze_id}))
+            self.assertTrue(stopped["stopped"])
+            written = payload(mcp.call("write_many", {"items": [
+                {"address": "0x1100", "type": "u32", "value": 10},
+            ]}))
+            self.assertTrue(written["all_verified"])
+
+    def test_find_pattern_tool(self):
+        memory = bytearray(0x2000)
+        memory[0x100:0x108] = b"\xaa\xaa\xaa\xde\x00\x0b\x00\x00"
+        memory[0x300:0x304] = b"\xde\x11\x0b\x00"
+        maps = [
+            MemoryMap(start=0x1000, end=0x3000, offset=0, prot=PROT_READ | PROT_WRITE, name="[heap]"),
+            MemoryMap(start=0x4000, end=0x5000, offset=0, prot=PROT_READ, name="libc.prx"),
+        ]
+        with FakePs4Debug(
+            processes=[ProcessInfo(42, "eboot.bin")],
+            infos={42: ProcessInfo(42, "eboot.bin", title_id="CUSA47783")},
+            maps=maps,
+            regions=[(0x1000, memory), (0x4000, bytearray(0x1000))],
+        ) as fake:
+            mcp = McpClient(fake.port)
+            self.addCleanup(mcp.close)
+            exact = payload(mcp.call("find_pattern", {"pattern": "de ad be"}))
+            self.assertEqual(exact["items"], [])
+            wildcard = payload(mcp.call("find_pattern", {"pattern": "de ?? 0b", "limit": 10}))
+            self.assertEqual([item["address"] for item in wildcard["items"]], ["0x1103", "0x1300"])
+            self.assertFalse(wildcard["truncated"])
+            limited = payload(mcp.call("find_pattern", {"pattern": "de ?? 0b", "limit": 1}))
+            self.assertTrue(limited["truncated"])
+            self.assertEqual(len(limited["items"]), 1)
+            bad = mcp.call("find_pattern", {"pattern": "?? ??"})
+            self.assertTrue(bad.get("isError"))
+            self.assertIn("MCP error -32602", bad["content"][0]["text"])
+            bad_hex = mcp.call("find_pattern", {"pattern": "zz"})
+            self.assertTrue(bad_hex.get("isError"))
 
 
 if __name__ == "__main__":

@@ -57,6 +57,8 @@ FILTER_COMPARES = (
     "decreased_by",
 )
 MAX_SAMPLE = 20
+PATTERN_MAX_BYTES = 256
+_HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
 
 
 class ScanError(RuntimeError):
@@ -95,6 +97,185 @@ class FilterOutcome:
     after: int
     unreadable: int
     elapsed_s: float
+
+
+@dataclass
+class PatternOutcome:
+    hits: list[tuple[int, str]]
+    limit: int
+    truncated: bool
+    bytes_scanned: int
+    skipped_bytes: int
+    maps_scanned: int
+    elapsed_s: float
+
+
+def parse_pattern(text: Any) -> tuple[bytes, bytes | None]:
+    if not isinstance(text, str):
+        raise ValueError("pattern must be a string")
+    raw = text.strip()
+    if raw.lower().startswith("0x"):
+        raw = raw[2:].strip()
+    if not raw:
+        raise ValueError("pattern cannot be empty")
+    tokens: list[int | None] = []
+    if any(ch.isspace() for ch in raw):
+        for part in raw.split():
+            if part == "??":
+                tokens.append(None)
+            elif len(part) == 2 and all(ch in _HEX_DIGITS for ch in part):
+                tokens.append(int(part, 16))
+            else:
+                raise ValueError(f"invalid pattern byte: {part!r} (use two hex digits or ??)")
+    else:
+        if len(raw) % 2:
+            raise ValueError("pattern hex string must have an even number of characters")
+        for index in range(0, len(raw), 2):
+            part = raw[index:index + 2]
+            if part == "??":
+                tokens.append(None)
+            elif all(ch in _HEX_DIGITS for ch in part):
+                tokens.append(int(part, 16))
+            else:
+                raise ValueError(f"invalid pattern byte: {part!r} (use two hex digits or ??)")
+    if len(tokens) > PATTERN_MAX_BYTES:
+        raise ValueError(f"pattern can contain at most {PATTERN_MAX_BYTES} bytes")
+    if all(token is None for token in tokens):
+        raise ValueError("pattern must contain at least one fixed byte")
+    pattern = bytes(token or 0 for token in tokens)
+    if all(token is not None for token in tokens):
+        return pattern, None
+    mask = bytes(0xFF if token is not None else 0 for token in tokens)
+    return pattern, mask
+
+
+def _pattern_anchor(pattern: bytes, mask: bytes | None) -> tuple[int, bytes]:
+    if mask is None:
+        return 0, pattern
+    best_start = 0
+    best_len = 0
+    start = None
+    for index, fixed in enumerate(mask):
+        if fixed:
+            if start is None:
+                start = index
+        elif start is not None:
+            if index - start > best_len:
+                best_start, best_len = start, index - start
+            start = None
+    if start is not None and len(mask) - start > best_len:
+        best_start, best_len = start, len(mask) - start
+    return best_start, pattern[best_start:best_start + best_len]
+
+
+def _pattern_starts(data: bytes, pattern: bytes, mask: bytes | None,
+                    anchor_pos: int, anchor: bytes):
+    if mask is None:
+        position = 0
+        while True:
+            found = data.find(pattern, position)
+            if found < 0:
+                return
+            yield found
+            position = found + 1
+    length = len(pattern)
+    position = 0
+    while True:
+        found = data.find(anchor, position)
+        if found < 0:
+            return
+        start = found - anchor_pos
+        if start >= 0 and start + length <= len(data):
+            if all(not mask[i] or data[start + i] == pattern[i] for i in range(length)):
+                yield start
+        position = found + 1
+
+
+def find_pattern(
+    client: Ps4DebugClient,
+    pid: int,
+    pattern: bytes,
+    mask: bytes | None,
+    maps: list[MemoryMap],
+    *,
+    limit: int = 50,
+    process_name: str = "",
+    title_id: str = "",
+) -> PatternOutcome:
+    if not pattern:
+        raise ValueError("pattern cannot be empty")
+    if len(pattern) > PATTERN_MAX_BYTES:
+        raise ValueError(f"pattern can contain at most {PATTERN_MAX_BYTES} bytes")
+    if mask is not None and len(mask) != len(pattern):
+        raise ValueError("pattern mask length must match pattern length")
+    if mask is not None and not any(mask):
+        raise ValueError("pattern must contain at least one fixed byte")
+    if limit < 1:
+        raise ValueError("limit must be >= 1")
+    if not maps:
+        raise ScanError("no maps to scan in the selected range")
+    del process_name, title_id  # reserved for future outcome metadata; scan is one-shot
+    length = len(pattern)
+    anchor_pos, anchor = _pattern_anchor(pattern, mask)
+    started = time.monotonic()
+    hits: list[tuple[int, str]] = []
+    truncated = False
+    bytes_scanned = 0
+    skipped_bytes = 0
+    maps_scanned = 0
+    stop = False
+    for entry in maps:
+        maps_scanned += 1
+        tail = b""
+        current = entry.start
+        while current < entry.end:
+            read_len = min(MAX_READ_CHUNK, entry.end - current)
+            try:
+                data = client.read(pid, current, read_len)
+            except Ps4DebugUnavailable:
+                raise
+            except Ps4DebugError:
+                skipped_bytes += read_len
+                current += read_len
+                tail = b""
+                continue
+            if len(data) != read_len:
+                skipped_bytes += read_len
+                current += read_len
+                tail = b""
+                continue
+            bytes_scanned += read_len
+            combined = tail + data
+            combined_start = current - len(tail)
+            for match_start in _pattern_starts(combined, pattern, mask, anchor_pos, anchor):
+                address = combined_start + match_start
+                if tail and address < current and address + length <= current:
+                    continue
+                hits.append((address, entry.name))
+                if len(hits) > limit:
+                    truncated = True
+                    stop = True
+                    break
+            if stop:
+                break
+            if length > 1:
+                tail = combined[-(length - 1):]
+            current += read_len
+        if stop:
+            break
+    if bytes_scanned == 0:
+        raise ScanError("failed to read any memory block")
+    if truncated:
+        hits = hits[:limit]
+    return PatternOutcome(
+        hits=hits,
+        limit=limit,
+        truncated=truncated,
+        bytes_scanned=bytes_scanned,
+        skipped_bytes=skipped_bytes,
+        maps_scanned=maps_scanned,
+        elapsed_s=round(time.monotonic() - started, 3),
+    )
 
 
 def parse_address(value: Any, field: str = "address") -> int:
